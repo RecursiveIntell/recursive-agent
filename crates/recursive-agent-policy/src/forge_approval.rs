@@ -96,6 +96,39 @@ pub struct ForgeApprovalWitnessV1 {
     pub signature: Vec<u8>,
 }
 
+/// In-process capability proving that a Forge witness passed the enrolled
+/// verifier. Fields are private so callers cannot synthesize one from a raw
+/// `PermitBindingV1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedForgeApprovalV1 {
+    binding: PermitBindingV1,
+    request_id: String,
+}
+
+impl VerifiedForgeApprovalV1 {
+    pub fn binding(&self) -> &PermitBindingV1 {
+        &self.binding
+    }
+}
+
+/// In-process capability proving a signed Forge approval was bound to the
+/// daemon's enrolled filesystem effect. Only this type can be issued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrolledForgeApprovalV1 {
+    binding: PermitBindingV1,
+    request_id: String,
+}
+
+impl EnrolledForgeApprovalV1 {
+    pub fn binding(&self) -> &PermitBindingV1 {
+        &self.binding
+    }
+
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+}
+
 #[derive(serde::Serialize)]
 struct ForgeApprovalSigningPayloadV1<'a> {
     request: &'a ForgeApprovalRequestV1,
@@ -287,7 +320,7 @@ impl ForgeApprovalVerifierV1 {
         &self,
         witness: &ForgeApprovalWitnessV1,
         trusted_now: DateTime<Utc>,
-    ) -> Result<PermitBindingV1, PolicyError> {
+    ) -> Result<VerifiedForgeApprovalV1, PolicyError> {
         witness.request.validate(trusted_now)?;
         if witness.key_id != self.key_id {
             return Err(invalid("key id does not match enrolled verifier"));
@@ -343,7 +376,10 @@ impl ForgeApprovalVerifierV1 {
             args_digest: content_digest(&call.args)?,
         };
         binding.validate()?;
-        Ok(binding)
+        Ok(VerifiedForgeApprovalV1 {
+            binding,
+            request_id: request.request_id.clone(),
+        })
     }
 
     /// Replace the witness-neutral effect with the daemon enrollment's closed
@@ -352,9 +388,10 @@ impl ForgeApprovalVerifierV1 {
     /// Forge tool and policy, no parent).
     pub fn bind_enrolled_effect(
         &self,
-        binding: &PermitBindingV1,
+        approval: &VerifiedForgeApprovalV1,
         enrollment: &ForgeEnrollmentEffectV1,
-    ) -> Result<PermitBindingV1, PolicyError> {
+    ) -> Result<EnrolledForgeApprovalV1, PolicyError> {
+        let binding = &approval.binding;
         if !is_unbound_forge_binding(binding) {
             return Err(invalid("binding is not an unbound Forge binding"));
         }
@@ -368,7 +405,10 @@ impl ForgeApprovalVerifierV1 {
         };
         bound.effect_digest = content_digest(&bound.effect)?;
         bound.validate()?;
-        Ok(bound)
+        Ok(EnrolledForgeApprovalV1 {
+            binding: bound,
+            request_id: approval.request_id.clone(),
+        })
     }
 }
 
@@ -454,5 +494,268 @@ impl ForgeEnrollmentEffectV1 {
             }
         }
         Ok(())
+    }
+}
+
+/// Upper bound on permit records scanned for Forge request uniqueness.
+const MAX_FORGE_SCAN_RECORDS: usize = 4096;
+
+/// Durable, closed marker that a consumed Forge root has been claimed for its
+/// one permitted launch. A marker is intentionally never removed: after a
+/// crash the effect is unknown, so retrying would risk a second execution.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForgeLaunchClaimRecordV1 {
+    schema: String,
+    permit_id: recursive_agent_contracts::CurrentPermitId,
+    preflight_receipt_digest: ContentDigest,
+    claimed_at: DateTime<Utc>,
+}
+
+/// Fresh in-process authorization returned only after the durable one-shot
+/// launch marker has been committed. It cannot be serialized or cloned.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ForgeLaunchClaimV1 {
+    permit_id: recursive_agent_contracts::CurrentPermitId,
+    preflight_receipt_digest: ContentDigest,
+    claimed_at: DateTime<Utc>,
+}
+
+impl ForgeLaunchClaimV1 {
+    pub fn permit_id(&self) -> &recursive_agent_contracts::CurrentPermitId {
+        &self.permit_id
+    }
+
+    pub fn preflight_receipt_digest(&self) -> &ContentDigest {
+        &self.preflight_receipt_digest
+    }
+}
+
+const FORGE_LAUNCH_CLAIM_SCHEMA_V1: &str = "recursive-agent.forge-launch-claim/v1";
+
+fn forge_launch_claim_name(
+    permit_id: &recursive_agent_contracts::CurrentPermitId,
+) -> Result<String, PolicyError> {
+    Ok(format!(
+        ".forge-launch-{}.json",
+        content_digest(permit_id)?.hex()
+    ))
+}
+
+impl crate::DurablePermitStore {
+    /// Caller must hold the store lock. Refuses a *new* Forge permit when any
+    /// other durable record already carries the same Forge scope (one scope per
+    /// `request_id`). A changed time window derives a different permit ID, so
+    /// identity-keyed idempotence alone would let one approval mint two
+    /// single-use permits.
+    pub(crate) fn refuse_duplicate_forge_request_locked(
+        &self,
+        binding: &PermitBindingV1,
+        new_permit_id: &recursive_agent_contracts::CurrentPermitId,
+    ) -> Result<(), PolicyError> {
+        use rustix::fs::{Mode, OFlags};
+        use std::io::Read;
+        let entries = rustix::fs::Dir::read_from(std::os::fd::AsFd::as_fd(&*self.root))
+            .map_err(std::io::Error::from)?;
+        let mut scanned = 0usize;
+        for entry in entries {
+            let entry = entry.map_err(std::io::Error::from)?;
+            let name = entry.file_name().to_bytes();
+            if !name.starts_with(b"permit-") || !name.ends_with(b".json") {
+                continue;
+            }
+            scanned += 1;
+            if scanned > MAX_FORGE_SCAN_RECORDS {
+                return Err(invalid("permit inventory exceeds Forge scan bound"));
+            }
+            let name = std::str::from_utf8(name).map_err(|_| invalid("invalid record name"))?;
+            let fd = crate::secure_open_at(
+                &self.root,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )?;
+            let mut bytes = Vec::new();
+            std::fs::File::from(fd)
+                .take(crate::MAX_PERMIT_RECORD_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > crate::MAX_PERMIT_RECORD_BYTES {
+                return Err(invalid("permit record exceeds bound"));
+            }
+            // Fail closed: an unreadable record could be a conflicting Forge
+            // permit, so refuse issuance rather than skip it.
+            let value = parse_strict_json_value(&bytes)
+                .map_err(|_| invalid("unreadable permit record during Forge scan"))?;
+            let record: crate::PermitRecordV1 = serde_json::from_value(value)
+                .map_err(|_| invalid("unreadable permit record during Forge scan"))?;
+            if record.permit.permit_id != *new_permit_id
+                && record.permit.binding.effect.scope_name == binding.effect.scope_name
+            {
+                return Err(invalid("a permit already exists for this Forge request"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Root-permit authority check used immediately before a Forge launch.
+    /// Replaces the parent-authority check (Forge permits have no parent).
+    /// Requires, under the store lock: a Forge-family record, consumed exactly
+    /// by the preflight the runner holds, no outcome yet, and not expired.
+    pub fn validate_forge_root_authority(
+        &self,
+        permit_id: &recursive_agent_contracts::CurrentPermitId,
+        preflight_receipt_digest: &ContentDigest,
+        trusted_clock: impl FnOnce() -> DateTime<Utc>,
+    ) -> Result<crate::PermitEvidenceV1, PolicyError> {
+        self.with_lock(|| {
+            let trusted_now = trusted_clock();
+            let record = self.read_record_or_reject(permit_id)?;
+            let binding = &record.permit.binding;
+            if binding.tool != FORGE_EXECUTE_TOOL
+                || binding.policy_version != FORGE_APPROVAL_POLICY_VERSION_V1
+                || binding.parent_permit_id.is_some()
+            {
+                return Err(invalid("not a Forge root permit"));
+            }
+            let crate::PermitStateV1::Consumed { consumed_at } = record.state else {
+                return Err(invalid("Forge permit is not consumed"));
+            };
+            let preflight = record
+                .preflight_receipt
+                .as_ref()
+                .ok_or_else(|| invalid("Forge permit has no preflight receipt"))?;
+            preflight.validate()?;
+            if preflight.receipt_digest != *preflight_receipt_digest
+                || preflight.recorded_at != consumed_at
+            {
+                return Err(invalid(
+                    "preflight does not match the consumed Forge permit",
+                ));
+            }
+            if record.outcome_receipt.is_some() {
+                return Err(invalid("Forge permit already has a recorded outcome"));
+            }
+            if trusted_now < consumed_at || trusted_now >= binding.expires_at {
+                return Err(invalid("Forge permit is outside its validity window"));
+            }
+            crate::PermitEvidenceV1::from_record(&record)
+        })
+    }
+
+    /// Atomically and durably claim the sole launch of a consumed Forge root.
+    /// The returned capability is process-local. A second call, including
+    /// after restart or an ambiguous crash, refuses rather than replaying.
+    pub fn claim_forge_launch(
+        &self,
+        permit_id: &recursive_agent_contracts::CurrentPermitId,
+        preflight_receipt_digest: &ContentDigest,
+        trusted_clock: impl Fn() -> DateTime<Utc>,
+    ) -> Result<ForgeLaunchClaimV1, PolicyError> {
+        use std::io::{Read, Write};
+        self.with_lock(|| {
+            let trusted_now = trusted_clock();
+            let record = self.read_record_or_reject(permit_id)?;
+            let binding = &record.permit.binding;
+            if binding.tool != FORGE_EXECUTE_TOOL
+                || binding.policy_version != FORGE_APPROVAL_POLICY_VERSION_V1
+                || binding.parent_permit_id.is_some()
+                || binding.parent_operation_id.is_some()
+            {
+                return Err(invalid("not a Forge root permit"));
+            }
+            let crate::PermitStateV1::Consumed { consumed_at } = record.state else {
+                return Err(invalid("Forge permit is not consumed"));
+            };
+            let preflight = record
+                .preflight_receipt
+                .as_ref()
+                .ok_or_else(|| invalid("Forge permit has no preflight receipt"))?;
+            preflight.validate()?;
+            if preflight.receipt_digest != *preflight_receipt_digest
+                || preflight.recorded_at != consumed_at
+            {
+                return Err(invalid(
+                    "preflight does not match the consumed Forge permit",
+                ));
+            }
+            if record.outcome_receipt.is_some() {
+                return Err(invalid("Forge permit already has a recorded outcome"));
+            }
+            if trusted_now < consumed_at || trusted_now >= binding.expires_at {
+                return Err(invalid("Forge permit is outside its validity window"));
+            }
+
+            let final_now = trusted_clock();
+            if final_now < trusted_now {
+                return Err(invalid("trusted clock regressed"));
+            }
+            if final_now < consumed_at || final_now >= binding.expires_at {
+                return Err(invalid("Forge permit is outside its validity window"));
+            }
+
+            let claim = ForgeLaunchClaimRecordV1 {
+                schema: FORGE_LAUNCH_CLAIM_SCHEMA_V1.into(),
+                permit_id: permit_id.clone(),
+                preflight_receipt_digest: preflight_receipt_digest.clone(),
+                claimed_at: final_now,
+            };
+            let name = forge_launch_claim_name(permit_id)?;
+            let fd = crate::secure_open_at(
+                &self.root,
+                &name,
+                rustix::fs::OFlags::WRONLY
+                    | rustix::fs::OFlags::CREATE
+                    | rustix::fs::OFlags::EXCL
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC
+                    | rustix::fs::OFlags::NONBLOCK,
+                rustix::fs::Mode::from_bits_truncate(0o600),
+            )
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    invalid("Forge launch was already claimed")
+                } else {
+                    error.into()
+                }
+            })?;
+            let mut file = std::fs::File::from(fd);
+            file.write_all(&jcs_canonical(&claim)?)?;
+            file.sync_all()?;
+            self.root.sync_all()?;
+
+            let readback_fd = crate::secure_open_at(
+                &self.root,
+                &name,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC
+                    | rustix::fs::OFlags::NONBLOCK,
+                rustix::fs::Mode::empty(),
+            )?;
+            let mut readback_bytes = Vec::new();
+            std::fs::File::from(readback_fd)
+                .take(4097)
+                .read_to_end(&mut readback_bytes)?;
+            if readback_bytes.len() > 4096 {
+                return Err(invalid("Forge launch claim record exceeds bound"));
+            }
+            let readback_value = parse_strict_json_value(&readback_bytes)
+                .map_err(|_| invalid("Forge launch claim readback is malformed"))?;
+            let readback: ForgeLaunchClaimRecordV1 = serde_json::from_value(readback_value)
+                .map_err(|_| invalid("Forge launch claim readback is malformed"))?;
+            if readback.schema != FORGE_LAUNCH_CLAIM_SCHEMA_V1
+                || readback.permit_id != *permit_id
+                || readback.preflight_receipt_digest != *preflight_receipt_digest
+                || readback.claimed_at != final_now
+                || jcs_canonical(&readback)? != readback_bytes
+            {
+                return Err(invalid("Forge launch claim readback mismatch"));
+            }
+            Ok(ForgeLaunchClaimV1 {
+                permit_id: permit_id.clone(),
+                preflight_receipt_digest: preflight_receipt_digest.clone(),
+                claimed_at: final_now,
+            })
+        })
     }
 }

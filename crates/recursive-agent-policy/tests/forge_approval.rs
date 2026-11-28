@@ -94,7 +94,8 @@ fn refused(witness: &ForgeApprovalWitnessV1) -> Result<String, Box<dyn std::erro
 #[test]
 fn exact_signed_witness_derives_closed_forge_binding() -> TestResult {
     let witness = sign(request()?)?;
-    let binding = verifier()?.verify_and_build_binding(&witness, now())?;
+    let verified = verifier()?.verify_and_build_binding(&witness, now())?;
+    let binding = verified.binding();
     let call = witness.request.execute_call()?;
     assert_eq!(binding.tool, FORGE_EXECUTE_TOOL);
     assert_eq!(binding.policy_version, FORGE_APPROVAL_POLICY_VERSION_V1);
@@ -117,7 +118,7 @@ fn exact_signed_witness_derives_closed_forge_binding() -> TestResult {
     );
     // Deterministic: re-verification yields an identical binding.
     assert_eq!(
-        binding,
+        verified,
         verifier()?.verify_and_build_binding(&witness, now())?
     );
     Ok(())

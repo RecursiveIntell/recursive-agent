@@ -2942,12 +2942,14 @@ impl DurablePermitStore {
     /// mint a Forge binding (see the fence in `issue_authority`).
     pub fn issue_forge(
         &self,
-        binding: &PermitBindingV1,
+        approval: &EnrolledForgeApprovalV1,
         executable_authority: Vec<ExecutableAuthorityV1>,
         trusted_now: DateTime<Utc>,
     ) -> Result<ExecutionPermitV1, PolicyError> {
+        let binding = approval.binding();
         if binding.tool != FORGE_EXECUTE_TOOL
             || binding.policy_version != FORGE_APPROVAL_POLICY_VERSION_V1
+            || binding.effect.scope_name != format!("forge-approval:{}", approval.request_id())
             || binding.parent_permit_id.is_some()
             || binding.parent_operation_id.is_some()
             || binding.effect.network_allowed
@@ -3135,6 +3137,9 @@ impl DurablePermitStore {
             if existing_child.is_some() {
                 return Ok(permit);
             }
+            if forge == ForgeIssuance::Allowed {
+                self.refuse_duplicate_forge_request_locked(binding, &permit.permit_id)?;
+            }
             self.replace_record(&record, None)?;
             Ok(permit)
         })
@@ -3204,7 +3209,7 @@ impl DurablePermitStore {
         ) {
             Ok(fd) => fd,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(NormalChatFamilyStateV1::empty())
+                return Ok(NormalChatFamilyStateV1::empty());
             }
             Err(error) => return Err(error.into()),
         };
