@@ -8,8 +8,8 @@ use recursive_agent_contracts::{
     ProviderEgressOperationEnvelopeV3, StrictJsonError, ToolCallSpecV1,
 };
 use recursive_agent_policy::{
-    OperatorApprovalWitnessV1, PermitApprovalRequestV1, PermitBindingV1,
-    ProductionApprovalWitnessV1, ReportedEffectOutcomeV1,
+    ForgeApprovalRequestV1, ForgeApprovalWitnessV1, OperatorApprovalWitnessV1,
+    PermitApprovalRequestV1, PermitBindingV1, ProductionApprovalWitnessV1, ReportedEffectOutcomeV1,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -254,6 +254,22 @@ pub enum IpcRequestV1 {
     StartNativeRaw { operation_json_b64: String },
     /// Recorded V3 read using the same contracts-owned raw family admission.
     ReadRecordedProviderOutputNativeRaw { operation_json_b64: String },
+    /// Verify one Forge witness with the daemon's enrolled Forge key, bind the
+    /// enrolled filesystem effect, and issue the sole root permit. Refused
+    /// unless the daemon was started with `--forge-enrollment-file`.
+    ForgeApprovalIssue {
+        witness: Box<ForgeApprovalWitnessV1>,
+    },
+    /// Read-only Forge permit state. Never grants dispatch or retry.
+    ForgeApprovalReadback {
+        permit_id: CurrentPermitId,
+        request: Box<ForgeApprovalRequestV1>,
+    },
+    /// Execute one issued Forge permit exactly once inside the sandbox.
+    ForgeExecute {
+        permit_id: CurrentPermitId,
+        request: Box<ForgeApprovalRequestV1>,
+    },
 }
 
 /// Typed failures from exact frame and request-envelope decoding.

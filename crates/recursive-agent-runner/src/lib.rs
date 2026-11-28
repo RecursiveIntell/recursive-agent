@@ -26,6 +26,7 @@ pub use deps::{
     RuntimeStoreDependencyV1,
 };
 pub use error::RuntimeDependencyError;
+pub use forge_staging::{forge_staged_input_digests, ForgeStagingError};
 pub use managed_admission::{
     LaneRequirementV1, ManagedAdmissionConfigV1, ManagedAdmissionDomain, ManagedAdmissionError,
     ManagedAdmissionRequestV1, ManagedAdmissionSnapshotV1, ManagedBudgetV1, ManagedQueueClassV1,

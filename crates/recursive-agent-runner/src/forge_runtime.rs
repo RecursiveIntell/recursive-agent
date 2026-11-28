@@ -275,6 +275,7 @@ impl RuntimeService {
         permit_id: &CurrentPermitId,
         request: &ForgeApprovalRequestV1,
     ) -> Result<ForgeApprovalReadbackV1, RuntimeServiceError> {
+        self.require_forge()?;
         let store = self.forge_store()?;
         let record = store.state(permit_id)?;
         require_request_binding(&record.permit.binding, request)?;
@@ -482,7 +483,7 @@ mod tests {
 
         fn request(&self) -> Result<ForgeApprovalRequestV1, Box<dyn std::error::Error>> {
             let (input_digest, artifact_digests) =
-                forge_staging::staged_digests_for_test(&self.enrollment.effect)?;
+                forge_staging::forge_staged_input_digests(&self.enrollment.effect)?;
             let now = self.clock.now();
             let digest = |value: &str| ContentDigest::compute(value.as_bytes());
             Ok(ForgeApprovalRequestV1 {

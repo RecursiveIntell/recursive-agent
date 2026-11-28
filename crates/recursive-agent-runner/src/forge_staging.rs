@@ -14,7 +14,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ForgeStagingError {
+pub enum ForgeStagingError {
     #[error("Forge enrollment root is not a canonical existing directory: {0}")]
     NonCanonicalRoot(String),
     #[error("Forge enrollment roots overlap")]
@@ -120,10 +120,10 @@ pub(crate) fn validate_staged_inputs(
     Ok(())
 }
 
-/// Test-only projection of the canonical staged manifest digests, computed by
-/// the same traversal the runtime enforces (never a parallel implementation).
-#[cfg(test)]
-pub(crate) fn staged_digests_for_test(
+/// Canonical staged-input digests `(input_digest, artifact_digests)` computed
+/// by the exact traversal the runtime enforces. Read-only; grants nothing. A
+/// signer must use this owner rather than re-implementing the manifest.
+pub fn forge_staged_input_digests(
     enrollment: &ForgeEnrollmentEffectV1,
 ) -> Result<(ContentDigest, Vec<ContentDigest>), ForgeStagingError> {
     let manifest = staged_manifest(enrollment)?;
