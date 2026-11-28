@@ -2,6 +2,7 @@
 
 mod context_authority;
 mod forge_approval;
+use forge_approval::ForgeIssuance;
 pub use forge_approval::*;
 mod inference_budget;
 pub use inference_budget::*;
@@ -52,6 +53,8 @@ use thiserror::Error;
 
 const MAX_PERMIT_RECORD_BYTES: u64 = 1024 * 1024;
 const MAX_LIVE_LEASE_MILLISECONDS: i64 = 300_000;
+// The Forge verifier window must never exceed what the store can issue.
+const _: () = assert!(FORGE_APPROVAL_MAX_VALIDITY_MS <= MAX_LIVE_LEASE_MILLISECONDS);
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -2932,6 +2935,41 @@ impl DurablePermitStore {
         )
     }
 
+    /// Issue the sole root permit of the Forge execution family. The binding
+    /// must come from `ForgeApprovalVerifierV1::bind_enrolled_effect`, and the
+    /// executor plus its trampolines must be bound as executable authority so
+    /// the sandbox can refuse a swapped binary. No other issuance path may
+    /// mint a Forge binding (see the fence in `issue_authority`).
+    pub fn issue_forge(
+        &self,
+        binding: &PermitBindingV1,
+        executable_authority: Vec<ExecutableAuthorityV1>,
+        trusted_now: DateTime<Utc>,
+    ) -> Result<ExecutionPermitV1, PolicyError> {
+        if binding.tool != FORGE_EXECUTE_TOOL
+            || binding.policy_version != FORGE_APPROVAL_POLICY_VERSION_V1
+            || binding.parent_permit_id.is_some()
+            || binding.parent_operation_id.is_some()
+            || binding.effect.network_allowed
+            || binding.effect.write_roots.len() != 1
+            || binding.effect.read_roots.is_empty()
+            || executable_authority.is_empty()
+        {
+            return Err(PolicyError::InvalidLease(
+                "forge permit requires an enrolled Forge binding and executable authority".into(),
+            ));
+        }
+        self.issue_authority_checked(
+            binding,
+            PermitPurposeV1::Effect,
+            None,
+            executable_authority,
+            trusted_now,
+            None,
+            ForgeIssuance::Allowed,
+        )
+    }
+
     fn issue_authority(
         &self,
         binding: &PermitBindingV1,
@@ -2941,6 +2979,35 @@ impl DurablePermitStore {
         trusted_now: DateTime<Utc>,
         normal_chat_family: Option<NormalChatFamilyReservationV1>,
     ) -> Result<ExecutionPermitV1, PolicyError> {
+        self.issue_authority_checked(
+            binding,
+            purpose,
+            delegation_ceiling,
+            executable_authority,
+            trusted_now,
+            normal_chat_family,
+            ForgeIssuance::Refused,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn issue_authority_checked(
+        &self,
+        binding: &PermitBindingV1,
+        purpose: PermitPurposeV1,
+        delegation_ceiling: Option<DelegationCeilingV1>,
+        executable_authority: Vec<ExecutableAuthorityV1>,
+        trusted_now: DateTime<Utc>,
+        normal_chat_family: Option<NormalChatFamilyReservationV1>,
+        forge: ForgeIssuance,
+    ) -> Result<ExecutionPermitV1, PolicyError> {
+        // Single fence for every issuance path: only `issue_forge` may mint a
+        // binding in the Forge family (tool, policy version or scope name).
+        if forge == ForgeIssuance::Refused && is_forge_execute_binding(binding) {
+            return Err(PolicyError::InvalidLease(
+                "forge execution permits are issued only through issue_forge".into(),
+            ));
+        }
         binding.validate()?;
         if let Some(ceiling) = &delegation_ceiling {
             ceiling.validate()?;

@@ -35,8 +35,10 @@ pub const FORGE_EXECUTE_TOOL: &str = "forge_execute";
 /// Fixed actor for interactive Forge approval; never caller-selected.
 pub const FORGE_APPROVAL_ACTOR_V1: &str = "ares-desktop:forge-interactive";
 
-/// Maximum approval validity window (15 minutes).
-pub const FORGE_APPROVAL_MAX_VALIDITY_MS: i64 = 15 * 60 * 1000;
+/// Maximum approval validity window (5 minutes). This equals the durable
+/// store's live-lease ceiling: a longer witness could never be issued, so the
+/// verifier refuses it up front instead of failing later at issuance.
+pub const FORGE_APPROVAL_MAX_VALIDITY_MS: i64 = 5 * 60 * 1000;
 /// Maximum wall time a single Forge execution may request (30 minutes).
 pub const FORGE_APPROVAL_MAX_WALL_TIME_MS: u64 = 30 * 60 * 1000;
 /// Maximum captured output bytes for a single execution.
@@ -186,6 +188,7 @@ impl ForgeApprovalRequestV1 {
             || self.budget.max_wall_time_ms > FORGE_APPROVAL_MAX_WALL_TIME_MS
             || self.budget.max_output_bytes == 0
             || self.budget.max_output_bytes > FORGE_APPROVAL_MAX_OUTPUT_BYTES
+            || self.budget.max_artifact_bytes == 0
             || self.budget.max_artifact_bytes > FORGE_APPROVAL_MAX_ARTIFACT_BYTES
         {
             return Err(invalid("budget out of bounds"));
@@ -341,5 +344,115 @@ impl ForgeApprovalVerifierV1 {
         };
         binding.validate()?;
         Ok(binding)
+    }
+
+    /// Replace the witness-neutral effect with the daemon enrollment's closed
+    /// filesystem effect. Roots come only from enrollment, never the witness.
+    /// The binding must be exactly one this verifier derived (empty effect,
+    /// Forge tool and policy, no parent).
+    pub fn bind_enrolled_effect(
+        &self,
+        binding: &PermitBindingV1,
+        enrollment: &ForgeEnrollmentEffectV1,
+    ) -> Result<PermitBindingV1, PolicyError> {
+        if !is_unbound_forge_binding(binding) {
+            return Err(invalid("binding is not an unbound Forge binding"));
+        }
+        enrollment.validate()?;
+        let mut bound = binding.clone();
+        bound.effect = EffectScopeV1 {
+            scope_name: binding.effect.scope_name.clone(),
+            read_roots: enrollment.read_roots(),
+            write_roots: vec![enrollment.scratch_root.clone()],
+            network_allowed: false,
+        };
+        bound.effect_digest = content_digest(&bound.effect)?;
+        bound.validate()?;
+        Ok(bound)
+    }
+}
+
+fn is_unbound_forge_binding(binding: &PermitBindingV1) -> bool {
+    binding.tool == FORGE_EXECUTE_TOOL
+        && binding.policy_version == FORGE_APPROVAL_POLICY_VERSION_V1
+        && binding.parent_permit_id.is_none()
+        && binding.parent_operation_id.is_none()
+        && binding.actor.as_str() == FORGE_APPROVAL_ACTOR_V1
+        && binding.effect.scope_name.starts_with("forge-approval:")
+        && binding.effect.read_roots.is_empty()
+        && binding.effect.write_roots.is_empty()
+        && !binding.effect.network_allowed
+}
+
+/// True for any binding in the Forge execution family, bound or not. Generic
+/// issuance paths use this to refuse minting Forge permits.
+pub fn is_forge_execute_binding(binding: &PermitBindingV1) -> bool {
+    binding.tool == FORGE_EXECUTE_TOOL
+        || binding.policy_version == FORGE_APPROVAL_POLICY_VERSION_V1
+        || binding.effect.scope_name.starts_with("forge-approval:")
+}
+
+/// Whether an internal issuance call may mint a Forge-family binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForgeIssuance {
+    Allowed,
+    Refused,
+}
+
+/// Daemon-owned filesystem effect of one Forge enrollment. Every path is an
+/// absolute, normalized directory chosen by the operator at enrollment.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForgeEnrollmentEffectV1 {
+    /// Read-only toolchain sysroot (for example a pinned rustup toolchain).
+    pub toolchain_root: String,
+    /// Read-only root holding the staged, digest-checked request inputs.
+    pub staged_input_root: String,
+    /// The single writable scratch root for this execution.
+    pub scratch_root: String,
+}
+
+impl ForgeEnrollmentEffectV1 {
+    fn read_roots(&self) -> Vec<String> {
+        let mut roots = vec![self.toolchain_root.clone(), self.staged_input_root.clone()];
+        roots.sort();
+        roots
+    }
+
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        let roots = [
+            &self.toolchain_root,
+            &self.staged_input_root,
+            &self.scratch_root,
+        ];
+        for root in roots {
+            let path = std::path::Path::new(root);
+            if !path.is_absolute()
+                || path == std::path::Path::new("/")
+                || root.ends_with('/')
+                // `Path::components` normalizes `.` and `//`; check the raw
+                // spelling so only the canonical enrolled form is accepted.
+                || root.contains("//")
+                || root.split('/').any(|segment| segment == "." || segment == "..")
+                || root.chars().any(|c| c.is_control())
+                || path.components().any(|part| {
+                    matches!(
+                        part,
+                        std::path::Component::ParentDir | std::path::Component::CurDir
+                    )
+                })
+            {
+                return Err(invalid("invalid enrollment root"));
+            }
+        }
+        for (index, left) in roots.iter().enumerate() {
+            for right in &roots[index + 1..] {
+                let (a, b) = (std::path::Path::new(left), std::path::Path::new(right));
+                if a.starts_with(b) || b.starts_with(a) {
+                    return Err(invalid("enrollment roots must be disjoint"));
+                }
+            }
+        }
+        Ok(())
     }
 }

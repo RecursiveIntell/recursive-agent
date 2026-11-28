@@ -646,6 +646,9 @@ impl DurablePermitStore {
                 return Err(denied("call binding or admission mode rejected"));
             }
             let binding = verifier.verify_and_build_binding(witness, now)?;
+            if crate::is_forge_execute_binding(&binding) {
+                return Err(denied("forge bindings are not scoped external effects"));
+            }
             if binding.actor != scope.grant.actor
                 || binding.policy_version != scope.grant.policy_version
                 || binding.effect.write_roots != vec![scope.grant.write_root.clone()]

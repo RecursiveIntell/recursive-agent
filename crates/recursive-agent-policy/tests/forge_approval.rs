@@ -58,7 +58,7 @@ fn request() -> Result<ForgeApprovalRequestV1, Box<dyn std::error::Error>> {
         },
         issued_at: issued,
         not_before: issued,
-        expires_at: issued + TimeDelta::minutes(10),
+        expires_at: issued + TimeDelta::minutes(4),
     })
 }
 
@@ -354,7 +354,7 @@ fn temporal_and_structural_bounds_refuse() -> TestResult {
     type Mutation = fn(&mut ForgeApprovalRequestV1) -> TestResult;
     let cases: Vec<(&str, &str, Mutation)> = vec![
         ("too long", "invalid validity window", |r| {
-            r.expires_at = r.not_before + TimeDelta::minutes(16);
+            r.expires_at = r.not_before + TimeDelta::milliseconds(5 * 60 * 1000 + 1);
             Ok(())
         }),
         ("inverted", "invalid validity window", |r| {
