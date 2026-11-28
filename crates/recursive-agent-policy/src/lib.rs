@@ -1,6 +1,8 @@
 //! Static allowlist and durable, single-use capability leases.
 
 mod context_authority;
+mod forge_approval;
+pub use forge_approval::*;
 mod inference_budget;
 pub use inference_budget::*;
 mod normal_chat_attempt_v2;
