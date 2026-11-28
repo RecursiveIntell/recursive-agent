@@ -75,6 +75,20 @@ const NETWORK_SYSCALLS: &[&str] = &[
     "socketcall",
     "io_uring_setup",
 ];
+/// Versioned network mechanism. v2 (R03 C3, operator-approved B-narrow) keeps
+/// every NETWORK_SYSCALLS entry denied except two argument-conditional forms
+/// Rust std's fork/exec spawn path needs for its CLOEXEC error channel:
+/// `socketpair(AF_UNIX, ..)` and `recvfrom(.., src_addr = NULL, ..)` (plain
+/// `recv`). Neither can create an addressable endpoint: `socket()` of every
+/// family, `bind`, `connect`, `listen`, `accept*`, `sendto`, `sendmsg`,
+/// address-carrying `recvfrom` and `recvmsg` stay EPERM.
+const NETWORK_MECHANISM: &str = "shared_host_network_seccomp_socket_denial_v2_af_unix_pair";
+/// `(syscall, argument index, value)`: the syscall is denied unless argument
+/// `index` equals `value`. These are the only conditional rules.
+const NARROW_NETWORK_EXCEPTIONS: &[(&str, u32, u64)] = &[
+    ("socketpair", 0, nix::libc::AF_UNIX as u64),
+    ("recvfrom", 4, 0),
+];
 
 #[derive(Debug)]
 pub(super) struct DispatchToken {
@@ -1104,7 +1118,7 @@ fn execute_linux(
         bash_trampoline_byte_digest: &bash_authority.byte_digest,
         launcher_identity: &bwrap.identity,
         launcher_byte_digest: &launcher_authority.byte_digest,
-        network_mechanism: "shared_host_network_seccomp_socket_denial",
+        network_mechanism: NETWORK_MECHANISM,
         seccomp_policy_digest: seccomp.as_ref().map(|policy| policy.digest.as_str()),
         authorization_binding_digest: &authorization.binding_digest,
         setup_proof_digest: recursive_agent_contracts::ContentDigest::compute(nonce.as_bytes()),
@@ -1230,7 +1244,7 @@ fn execute_linux(
         private_pid_namespace: true,
         parent_death_control: true,
         network_isolated: seccomp.is_some(),
-        network_mechanism: Some("shared_host_network_seccomp_socket_denial".into()),
+        network_mechanism: Some(NETWORK_MECHANISM.into()),
         seccomp_policy_digest: seccomp.as_ref().map(|policy| policy.digest.clone()),
         denied_network_syscalls: seccomp
             .as_ref()
@@ -1375,34 +1389,39 @@ struct SeccompPolicy {
 
 #[cfg(target_os = "linux")]
 fn build_network_seccomp() -> Result<SeccompPolicy, SandboxError> {
-    use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall};
+    use libseccomp::{ScmpAction, ScmpArgCompare, ScmpCompareOp, ScmpFilterContext, ScmpSyscall};
 
     let mut filter = ScmpFilterContext::new(ScmpAction::Allow)
         .map_err(|error| SandboxError::Io(format!("seccomp context: {error}")))?;
     let mut denied_syscalls = Vec::new();
     for name in NETWORK_SYSCALLS {
         if let Ok(syscall) = ScmpSyscall::from_name(name) {
-            filter
-                .add_rule(ScmpAction::Errno(nix::libc::EPERM), syscall)
-                .map_err(|error| SandboxError::Io(format!("seccomp rule: {error}")))?;
-            denied_syscalls.push((*name).to_string());
+            let action = ScmpAction::Errno(nix::libc::EPERM);
+            let exception = NARROW_NETWORK_EXCEPTIONS
+                .iter()
+                .find(|(exception, _, _)| exception == name);
+            let added = match exception {
+                Some((_, index, value)) => filter.add_rule_conditional(
+                    action,
+                    syscall,
+                    &[ScmpArgCompare::new(*index, ScmpCompareOp::NotEqual, *value)],
+                ),
+                None => filter.add_rule(action, syscall),
+            };
+            added.map_err(|error| SandboxError::Io(format!("seccomp rule: {error}")))?;
+            // Evidence lists only unconditional denials. The two conditional
+            // rules are described by NETWORK_MECHANISM and the BPF digest.
+            if exception.is_none() {
+                denied_syscalls.push((*name).to_string());
+            }
         }
     }
-    for required in [
-        "socket",
-        "socketpair",
-        "connect",
-        "bind",
-        "listen",
-        "accept",
-        "sendto",
-        "sendmsg",
-        "recvfrom",
-        "recvmsg",
-        "shutdown",
-        "io_uring_setup",
-    ] {
+    for required in NETWORK_SYSCALLS {
+        let conditional = NARROW_NETWORK_EXCEPTIONS
+            .iter()
+            .any(|(exception, _, _)| exception == required);
         if ScmpSyscall::from_name(required).is_ok()
+            && !conditional
             && !denied_syscalls.iter().any(|name| name == required)
         {
             return Err(SandboxError::Io(format!(
