@@ -506,9 +506,12 @@ fn forge_root_authority_requires_exact_consumed_unexpired_unsettled() -> TestRes
     assert!(store
         .claim_forge_launch(&permit.permit_id, &fake, now)
         .is_err_and(|e| e.to_string().contains("preflight does not match")));
+    let claim_started = std::time::Instant::now();
     let launch = store.claim_forge_launch(&permit.permit_id, &digest, now)?;
     assert_eq!(launch.permit_id(), &permit.permit_id);
     assert_eq!(launch.preflight_receipt_digest(), &digest);
+    assert!(launch.monotonic_deadline() > std::time::Instant::now());
+    assert!(launch.monotonic_deadline() <= claim_started + std::time::Duration::from_secs(4 * 60));
     // A second in-process claim is refused, even before an outcome is recorded.
     assert!(store
         .claim_forge_launch(&permit.permit_id, &digest, now)

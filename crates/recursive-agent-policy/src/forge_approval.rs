@@ -21,6 +21,7 @@ use recursive_agent_contracts::{
     content_digest, derive_run_id, derive_step_id, jcs_canonical, parse_strict_json_value,
     ContentDigest, RunSpecV1, StepSpecV1, StrictJsonError, ToolCallSpecV1,
 };
+use std::time::Instant;
 
 use crate::{ActorPrincipalV1, EffectScopeV1, PermitBindingV1, PermitBudgetV1, PolicyError};
 
@@ -519,6 +520,7 @@ pub struct ForgeLaunchClaimV1 {
     permit_id: recursive_agent_contracts::CurrentPermitId,
     preflight_receipt_digest: ContentDigest,
     claimed_at: DateTime<Utc>,
+    monotonic_deadline: Instant,
 }
 
 impl ForgeLaunchClaimV1 {
@@ -528,6 +530,12 @@ impl ForgeLaunchClaimV1 {
 
     pub fn preflight_receipt_digest(&self) -> &ContentDigest {
         &self.preflight_receipt_digest
+    }
+
+    /// Non-serializable deadline captured when the durable launch claim was
+    /// issued. Callers cannot extend expiry by supplying a fresh deadline.
+    pub fn monotonic_deadline(&self) -> Instant {
+        self.monotonic_deadline
     }
 }
 
@@ -692,6 +700,14 @@ impl crate::DurablePermitStore {
             if final_now < consumed_at || final_now >= binding.expires_at {
                 return Err(invalid("Forge permit is outside its validity window"));
             }
+            let remaining = binding
+                .expires_at
+                .signed_duration_since(final_now)
+                .to_std()
+                .map_err(|_| invalid("Forge permit is outside its validity window"))?;
+            let monotonic_deadline = Instant::now()
+                .checked_add(remaining)
+                .ok_or_else(|| invalid("Forge monotonic deadline overflow"))?;
 
             let claim = ForgeLaunchClaimRecordV1 {
                 schema: FORGE_LAUNCH_CLAIM_SCHEMA_V1.into(),
@@ -755,6 +771,7 @@ impl crate::DurablePermitStore {
                 permit_id: permit_id.clone(),
                 preflight_receipt_digest: preflight_receipt_digest.clone(),
                 claimed_at: final_now,
+                monotonic_deadline,
             })
         })
     }

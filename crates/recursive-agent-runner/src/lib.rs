@@ -3,6 +3,7 @@
 mod autonomous;
 mod deps;
 mod error;
+mod forge_staging;
 mod managed_admission;
 mod normal_chat;
 mod runtime;

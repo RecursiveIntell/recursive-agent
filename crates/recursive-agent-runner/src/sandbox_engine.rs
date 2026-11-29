@@ -2,8 +2,8 @@
 
 use recursive_agent_contracts::ToolCallSpecV1;
 use recursive_agent_policy::{
-    AuthorizedContextEvidenceV1, DurablePermitStore, ExecutableAuthorityV1, PermitEvidenceStateV1,
-    PermitEvidenceV1,
+    AuthorizedContextEvidenceV1, DurablePermitStore, ExecutableAuthorityV1, ForgeLaunchClaimV1,
+    PermitEvidenceStateV1, PermitEvidenceV1,
 };
 use recursive_agent_sandbox::{
     EnforcementOutcome, EnforcementRecord, OperationRootEvidence, SandboxError,
@@ -82,7 +82,19 @@ pub(super) struct DispatchToken {
     started: Instant,
     trusted_started_at: chrono::DateTime<chrono::Utc>,
     parent_store: DurablePermitStore,
-    parent_monotonic_deadline: Instant,
+    authority: DispatchAuthority,
+}
+
+#[derive(Debug)]
+enum DispatchAuthority {
+    Parent {
+        monotonic_deadline: Instant,
+    },
+    ForgeRoot {
+        claim: ForgeLaunchClaimV1,
+        preflight_receipt_digest: recursive_agent_contracts::ContentDigest,
+        monotonic_deadline: Instant,
+    },
 }
 
 impl DispatchToken {
@@ -107,7 +119,56 @@ impl DispatchToken {
             started: Instant::now(),
             trusted_started_at,
             parent_store,
-            parent_monotonic_deadline,
+            authority: DispatchAuthority::Parent {
+                monotonic_deadline: parent_monotonic_deadline,
+            },
+        })
+    }
+
+    pub(super) fn from_forge_claim(
+        evidence: PermitEvidenceV1,
+        parent_store: DurablePermitStore,
+        claim: ForgeLaunchClaimV1,
+    ) -> Result<Self, SandboxError> {
+        evidence
+            .validate()
+            .map_err(|error| SandboxError::AuthorizationDenied(error.to_string()))?;
+        let trusted_started_at = match &evidence.state {
+            PermitEvidenceStateV1::Consumed { at } => *at,
+            _ => {
+                return Err(SandboxError::AuthorizationDenied(
+                    "Forge dispatch requires durable consumed permit evidence".into(),
+                ));
+            }
+        };
+        if evidence.binding.tool != recursive_agent_policy::FORGE_EXECUTE_TOOL
+            || evidence.binding.policy_version
+                != recursive_agent_policy::FORGE_APPROVAL_POLICY_VERSION_V1
+            || !evidence
+                .binding
+                .effect
+                .scope_name
+                .starts_with("forge-approval:")
+            || evidence.binding.parent_permit_id.is_some()
+            || evidence.binding.parent_operation_id.is_some()
+            || claim.permit_id() != &evidence.permit_id
+        {
+            return Err(SandboxError::AuthorizationDenied(
+                "Forge launch claim does not bind a Forge root permit".into(),
+            ));
+        }
+        let preflight_receipt_digest = claim.preflight_receipt_digest().clone();
+        let monotonic_deadline = claim.monotonic_deadline();
+        Ok(Self {
+            evidence,
+            started: Instant::now(),
+            trusted_started_at,
+            parent_store,
+            authority: DispatchAuthority::ForgeRoot {
+                claim,
+                preflight_receipt_digest,
+                monotonic_deadline,
+            },
         })
     }
 
@@ -168,14 +229,63 @@ impl DispatchToken {
         Ok(())
     }
 
+    fn validate_forge_dispatch(
+        &self,
+        call: &ToolCallSpecV1,
+        read_roots: &[String],
+        write_roots: &[String],
+        network_allowed: bool,
+        timeout_ms: u64,
+        max_output_bytes: u64,
+    ) -> Result<(), SandboxError> {
+        self.validate_call(call)?;
+        let binding = self.binding();
+        if call.tool != recursive_agent_policy::FORGE_EXECUTE_TOOL
+            || binding.policy_version != recursive_agent_policy::FORGE_APPROVAL_POLICY_VERSION_V1
+            || !binding.effect.scope_name.starts_with("forge-approval:")
+            || binding.parent_permit_id.is_some()
+            || binding.parent_operation_id.is_some()
+            || binding.effect.read_roots != read_roots
+            || binding.effect.write_roots != write_roots
+            || binding.effect.network_allowed != network_allowed
+        {
+            return Err(SandboxError::AuthorizationDenied(
+                "Forge dispatch does not match the consumed effect binding".into(),
+            ));
+        }
+        if network_allowed {
+            return Err(SandboxError::NetworkForbidden);
+        }
+        if timeout_ms == 0
+            || timeout_ms > binding.budget.max_wall_time_ms
+            || max_output_bytes == 0
+            || max_output_bytes > binding.budget.max_output_bytes
+        {
+            return Err(SandboxError::AuthorizationDenied(
+                "Forge dispatch exceeds consumed permit budget".into(),
+            ));
+        }
+        if !matches!(self.authority, DispatchAuthority::ForgeRoot { .. }) {
+            return Err(SandboxError::AuthorizationDenied(
+                "Forge dispatch requires explicit root authority".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn remaining_wall_time(&self) -> Result<Duration, SandboxError> {
         let child_remaining = Duration::from_millis(self.binding().budget.max_wall_time_ms)
             .checked_sub(self.started.elapsed())
             .ok_or_else(|| {
                 SandboxError::AuthorizationDenied("authorized wall-time budget is exhausted".into())
             })?;
-        let parent_remaining = self
-            .parent_monotonic_deadline
+        let monotonic_deadline = match &self.authority {
+            DispatchAuthority::Parent { monotonic_deadline }
+            | DispatchAuthority::ForgeRoot {
+                monotonic_deadline, ..
+            } => monotonic_deadline,
+        };
+        let parent_remaining = monotonic_deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(|| {
                 SandboxError::AuthorizationDenied("parent monotonic authority is exhausted".into())
@@ -184,7 +294,13 @@ impl DispatchToken {
     }
 
     fn validate_parent(&self) -> Result<(), SandboxError> {
-        if Instant::now() >= self.parent_monotonic_deadline {
+        let monotonic_deadline = match &self.authority {
+            DispatchAuthority::Parent { monotonic_deadline }
+            | DispatchAuthority::ForgeRoot {
+                monotonic_deadline, ..
+            } => monotonic_deadline,
+        };
+        if Instant::now() >= *monotonic_deadline {
             return Err(SandboxError::AuthorizationDenied(
                 "parent monotonic authority is exhausted".into(),
             ));
@@ -199,10 +315,34 @@ impl DispatchToken {
             .ok_or_else(|| {
                 SandboxError::AuthorizationDenied("trusted dispatch deadline overflow".into())
             })?;
-        self.parent_store
-            .validate_parent_authority(&self.evidence.permit_id, trusted_now)
-            .map(|_| ())
-            .map_err(|error| SandboxError::AuthorizationDenied(error.to_string()))
+        match &self.authority {
+            DispatchAuthority::Parent { .. } => self
+                .parent_store
+                .validate_parent_authority(&self.evidence.permit_id, trusted_now)
+                .map(|_| ())
+                .map_err(|error| SandboxError::AuthorizationDenied(error.to_string())),
+            DispatchAuthority::ForgeRoot {
+                claim,
+                preflight_receipt_digest,
+                ..
+            } => {
+                if claim.permit_id() != &self.evidence.permit_id
+                    || claim.preflight_receipt_digest() != preflight_receipt_digest
+                {
+                    return Err(SandboxError::AuthorizationDenied(
+                        "Forge launch claim identity changed".into(),
+                    ));
+                }
+                self.parent_store
+                    .validate_forge_root_authority(
+                        &self.evidence.permit_id,
+                        preflight_receipt_digest,
+                        || trusted_now,
+                    )
+                    .map(|_| ())
+                    .map_err(|error| SandboxError::AuthorizationDenied(error.to_string()))
+            }
+        }
     }
 
     fn evidence(&self) -> Result<AuthorizedContextEvidenceV1, SandboxError> {
@@ -480,6 +620,34 @@ pub(super) fn execute(
             spec.max_output_bytes,
         )
         .map_err(|error| SandboxError::AuthorizationDenied(error.to_string()))?;
+    execute_validated(spec, context, prepared)
+}
+
+pub(super) fn execute_forge(
+    spec: &SandboxSpec,
+    call: &ToolCallSpecV1,
+    context: DispatchToken,
+    prepared: PreparedDispatch,
+) -> Result<SandboxResult, SandboxError> {
+    validate_timeout_and_command(spec)?;
+    context
+        .validate_forge_dispatch(
+            call,
+            &spec.allowed_read_paths,
+            &spec.allowed_write_paths,
+            spec.allow_network,
+            spec.timeout_ms,
+            spec.max_output_bytes,
+        )
+        .map_err(|error| SandboxError::AuthorizationDenied(error.to_string()))?;
+    execute_validated(spec, context, prepared)
+}
+
+fn execute_validated(
+    spec: &SandboxSpec,
+    context: DispatchToken,
+    prepared: PreparedDispatch,
+) -> Result<SandboxResult, SandboxError> {
     if spec.allow_network {
         return Err(SandboxError::NetworkForbidden);
     }
@@ -1694,7 +1862,191 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> std::io::Result<BoundedO
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use chrono::{Duration as ChronoDuration, Utc};
+    use ed25519_dalek::Signer;
+    use recursive_agent_contracts::ContentDigest;
+    use recursive_agent_policy::{
+        ForgeApprovalMethodV1, ForgeApprovalRequestV1, ForgeApprovalVerifierV1,
+        ForgeApprovalWitnessV1, PermitBudgetV1, FORGE_APPROVAL_REQUEST_SCHEMA_V1,
+    };
     use std::os::unix::fs::PermissionsExt;
+
+    fn forge_dispatch_fixture(
+        root: &Path,
+    ) -> Result<(DispatchToken, ToolCallSpecV1, Vec<String>, Vec<String>), Box<dyn std::error::Error>>
+    {
+        use recursive_agent_policy::DurablePermitStore;
+
+        for name in ["toolchain", "stage", "scratch", "permits"] {
+            std::fs::create_dir(root.join(name))?;
+        }
+        let enrollment = recursive_agent_policy::ForgeEnrollmentEffectV1 {
+            toolchain_root: root.join("toolchain").display().to_string(),
+            staged_input_root: root.join("stage").display().to_string(),
+            scratch_root: root.join("scratch").display().to_string(),
+        };
+        let now = Utc::now();
+        let digest = |value: &str| ContentDigest::compute(value.as_bytes());
+        let request = ForgeApprovalRequestV1 {
+            schema: FORGE_APPROVAL_REQUEST_SCHEMA_V1.into(),
+            request_id: "dispatch-test-request".into(),
+            mission_id: "dispatch-test-mission".into(),
+            task_id: "dispatch-test-task".into(),
+            source_snapshot_digest: digest("source"),
+            policy_version: "policy-test".into(),
+            policy_digest: digest("policy"),
+            case_id: "case-test".into(),
+            plan_id: "plan-test".into(),
+            target_id: "target-test".into(),
+            scope: "unit".into(),
+            method: ForgeApprovalMethodV1::PairedPatch,
+            promotion_class: "development".into(),
+            candidate_digest: digest("candidate"),
+            input_digest: digest("inputs"),
+            artifact_digests: vec![digest("candidate")],
+            intent_digest: digest("intent"),
+            budget: PermitBudgetV1 {
+                max_wall_time_ms: 30_000,
+                max_output_bytes: 4096,
+                max_artifact_bytes: 4096,
+            },
+            issued_at: now,
+            not_before: now,
+            expires_at: now + ChronoDuration::minutes(2),
+        };
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        let key_id = "dispatch-test-key";
+        let verifier = ForgeApprovalVerifierV1::from_public_key_bytes(
+            key_id.into(),
+            signing_key.verifying_key().to_bytes(),
+        )?;
+        let signature = signing_key.sign(&recursive_agent_policy::forge_approval_signing_bytes(
+            &request, key_id,
+        )?);
+        let witness = ForgeApprovalWitnessV1 {
+            request: request.clone(),
+            key_id: key_id.into(),
+            signature: signature.to_bytes().to_vec(),
+        };
+        let verified = verifier.verify_and_build_binding(&witness, now)?;
+        let enrolled = verifier.bind_enrolled_effect(&verified, &enrollment)?;
+        let permit_root = std::fs::File::open(root.join("permits"))?;
+        let store = DurablePermitStore::from_dir_fd(&permit_root)?;
+        let executor = pin_trusted_executable(Path::new("/usr/bin/bash"), "test-bash")?;
+        let executable_authority = executor
+            .executable_authority
+            .clone()
+            .ok_or("pinned bash omitted executable authority")?;
+        let permit = store.issue_forge(&enrolled, vec![executable_authority], now)?;
+        let preflight =
+            store.consume_with_preflight(&permit.permit_id, &permit.binding, || Utc::now())?;
+        let claim =
+            store
+                .claim_forge_launch(&permit.permit_id, &preflight.receipt_digest, || Utc::now())?;
+        let dispatch_store =
+            DurablePermitStore::from_dir_fd(&std::fs::File::open(root.join("permits"))?)?;
+        let token = DispatchToken::from_forge_claim(preflight.evidence, dispatch_store, claim)?;
+        let call = request.execute_call()?;
+        let mut read_roots = vec![
+            enrollment.toolchain_root.clone(),
+            enrollment.staged_input_root.clone(),
+        ];
+        read_roots.sort();
+        let write_roots = vec![enrollment.scratch_root];
+        Ok((token, call, read_roots, write_roots))
+    }
+
+    #[test]
+    fn forge_root_dispatch_requires_exact_forge_authority_and_is_not_parent_authority(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let (mut token, call, read_roots, write_roots) = forge_dispatch_fixture(root.path())?;
+        token.validate_forge_dispatch(&call, &read_roots, &write_roots, false, 1000, 1024)?;
+        token.validate_parent()?;
+
+        let ordinary_store = recursive_agent_policy::DurablePermitStore::from_dir_fd(
+            &std::fs::File::open(root.path().join("permits"))?,
+        )?;
+        let forged_parent_token = DispatchToken::from_consumed(
+            token.evidence.clone(),
+            ordinary_store,
+            Instant::now() + Duration::from_secs(60),
+        )?;
+        assert!(forged_parent_token
+            .validate_forge_dispatch(&call, &read_roots, &write_roots, false, 1000, 1024)
+            .is_err());
+        assert!(forged_parent_token.validate_parent().is_err());
+
+        let mut changed_tool = call.clone();
+        changed_tool.tool = "shell".into();
+        assert!(token
+            .validate_forge_dispatch(&changed_tool, &read_roots, &write_roots, false, 1000, 1024)
+            .is_err());
+        let mut changed_args = call.clone();
+        changed_args.args = serde_json::json!({"forged": true});
+        assert!(token
+            .validate_forge_dispatch(&changed_args, &read_roots, &write_roots, false, 1000, 1024)
+            .is_err());
+        assert!(token
+            .validate_forge_dispatch(&call, &read_roots, &write_roots, true, 1000, 1024)
+            .is_err());
+        assert!(token
+            .validate_forge_dispatch(&call, &read_roots, &write_roots, false, 30_001, 1024)
+            .is_err());
+        assert!(token
+            .validate_forge_dispatch(&call, &read_roots, &write_roots, false, 1000, 4097)
+            .is_err());
+        let mut extra_read_root = read_roots.clone();
+        extra_read_root.push("/tmp/unapproved".into());
+        assert!(token
+            .validate_forge_dispatch(&call, &extra_read_root, &write_roots, false, 1000, 1024)
+            .is_err());
+        assert!(token
+            .validate_forge_dispatch(
+                &call,
+                &read_roots,
+                &["/tmp/unapproved".into()],
+                false,
+                1000,
+                1024
+            )
+            .is_err());
+        token.evidence.binding.effect.scope_name = "shell".into();
+        assert!(token
+            .validate_forge_dispatch(&call, &read_roots, &write_roots, false, 1000, 1024)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn forge_root_claim_cannot_be_paired_with_another_permits_evidence(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let left_root = tempfile::tempdir()?;
+        let right_root = tempfile::tempdir()?;
+        let (left, _, _, _) = forge_dispatch_fixture(left_root.path())?;
+        let (right, _, _, _) = forge_dispatch_fixture(right_root.path())?;
+        let DispatchToken {
+            evidence: left_evidence,
+            parent_store: left_store,
+            authority: left_authority,
+            ..
+        } = left;
+        let DispatchAuthority::ForgeRoot {
+            claim: left_claim, ..
+        } = left_authority
+        else {
+            return Err("fixture did not produce Forge-root authority".into());
+        };
+        assert!(
+            DispatchToken::from_forge_claim(right.evidence, left_store, left_claim).is_err(),
+            "a launch claim for one permit must not authorize another permit's evidence"
+        );
+        assert!(matches!(
+            left_evidence.state,
+            PermitEvidenceStateV1::Consumed { .. }
+        ));
+        Ok(())
+    }
 
     #[test]
     fn payload_marker_suffix_cannot_satisfy_setup_proof() {
