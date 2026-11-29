@@ -641,6 +641,17 @@ mod tests {
         Ok((outcome, scratch, fixture))
     }
 
+    /// The host's system Python, resolved the same way the canonical
+    /// containment tests do. The probes need only the stdlib (any Python 3),
+    /// and hosted runners ship a different minor version under /usr/bin.
+    fn system_python() -> Result<String, Box<dyn std::error::Error>> {
+        let path = std::fs::canonicalize("/usr/bin/python3")?;
+        Ok(path
+            .to_str()
+            .ok_or("canonical system Python path is not UTF-8")?
+            .to_owned())
+    }
+
     fn scope_of(
         outcome: &ForgeExecutionOutcomeV1,
     ) -> Result<recursive_agent_sandbox::ResourceScopeEvidenceV1, Box<dyn std::error::Error>> {
@@ -833,7 +844,7 @@ mod tests {
             "    os.kill(k,signal.SIGKILL)\n",
         );
         let (outcome, scratch, _fixture) =
-            run_forge_script(&format!("/usr/bin/python3.14 -c \"{program}\" \"$2\""))?;
+            run_forge_script(&format!("{} -c \"{program}\" \"$2\"", system_python()?))?;
         let forked: u64 = std::fs::read_to_string(scratch.join("forked"))?
             .trim()
             .parse()?;
@@ -900,9 +911,10 @@ mod tests {
     #[test]
     #[ignore = "allocates up to the 2 GiB Forge ceiling; run explicitly"]
     fn forge_scope_oom_kill_is_never_success() -> TestResult {
-        let (outcome, _scratch, _fixture) = run_forge_script(
-            "/usr/bin/python3.14 -c 'b=[]\nwhile True: b.append(bytearray(64<<20))'",
-        )?;
+        let (outcome, _scratch, _fixture) = run_forge_script(&format!(
+            "{} -c 'b=[]\nwhile True: b.append(bytearray(64<<20))'",
+            system_python()?
+        ))?;
         let scope = scope_of(&outcome)?;
         assert!(scope.oom_kills.is_some_and(|kills| kills >= 1), "{scope:?}");
         // The scope's own ceiling, not a host-wide OOM, stopped the payload.
@@ -948,7 +960,7 @@ mod tests {
             "open(sys.argv[1]+'/cpu','w').write('%f %f' % (t.children_user+t.children_system, wall))\n",
         );
         let (outcome, scratch, _fixture) =
-            run_forge_script(&format!("/usr/bin/python3.14 -c \"{program}\" \"$2\""))?;
+            run_forge_script(&format!("{} -c \"{program}\" \"$2\"", system_python()?))?;
         let scope = scope_of(&outcome)?;
         assert!(scope.limits_verified, "{scope:?}");
         assert_eq!(scope.cpu_max, "200000 100000");
@@ -1004,6 +1016,7 @@ mod tests {
     fn forge_launch_gets_private_procfs_only() -> TestResult {
         let mut fixture = Fixture::new()?;
         let host_pid = std::process::id();
+        let python = system_python()?;
         fixture.enrollment.executor_args = vec![
             "-c".into(),
             format!(
@@ -1012,7 +1025,7 @@ mod tests {
                  if {{ echo x > /proc/sys/kernel/hostname; }} 2>/dev/null; then w=writable; else w=denied; fi\n\
                  if [ -e /proc/{host_pid} ]; then h=visible; else h=hidden; fi\n\
                  netns=$(readlink /proc/self/ns/net)\n\
-                 /usr/bin/python3.14 -c \"import os,sys;s='fds='+' '.join(str(n) for n in range(3,1024) if os.path.exists(f'/proc/self/fd/{{n}}'));open(sys.argv[1],'w').write(s)\" \"$2/fd-probe\"\n\
+                 {python} -c \"import os,sys;s='fds='+' '.join(str(n) for n in range(3,1024) if os.path.exists(f'/proc/self/fd/{{n}}'));open(sys.argv[1],'w').write(s)\" \"$2/fd-probe\"\n\
                  u=$(($(wc -l < /proc/net/unix) - 1)); r=$(($(wc -l < /proc/net/route) - 1))\n\
                  printf 'exe=%s\\npids=%s\\nsys=%s\\nhost=%s\\nnetns=%s\\nunix=%s\\nroute=%s\\n' \"$exe\" \"$n\" \"$w\" \"$h\" \"$netns\" \"$u\" \"$r\" > \"$2/procfs-probe\""
             ),
