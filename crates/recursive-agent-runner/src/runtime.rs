@@ -1,6 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+#[path = "forge_runtime.rs"]
+mod forge_runtime;
+pub use forge_runtime::{
+    ForgeApprovalReadbackV1, ForgeEnrollmentV1, ForgeExecutionOutcomeV1, ForgeExecutionStatusV1,
+};
+
 use llm_tool_runtime::{
     ToolBudgetContext, ToolCall, ToolCtx, ToolExecutionPermit, ToolOriginKind, ToolPlannerStage,
     ToolRetryOwner, ToolRuntime,
@@ -246,6 +252,33 @@ pub enum RuntimeServiceError {
     /// The live parent is already finalized and cannot receive another call.
     #[error("live parent lifecycle has already been finalized")]
     LiveParentFinalized,
+    /// No Forge enrollment is configured on this runtime.
+    #[error("Forge execution is disabled in this runtime composition")]
+    ForgeDisabled,
+    /// Forge is a dedicated root; it cannot coexist with another authority.
+    #[error("Forge enrollment conflicts with another configured effect authority")]
+    ForgeEnrollmentConflict,
+    /// The Forge enrollment failed structural or filesystem validation.
+    #[error("Forge enrollment is invalid")]
+    ForgeEnrollmentInvalid,
+    /// The request is not exactly the request bound by the stored permit.
+    #[error("Forge request does not match the issued permit")]
+    ForgeRequestMismatch,
+    /// Staged inputs did not match the request before consumption.
+    #[error("Forge staged input rejected: {0}")]
+    ForgeStagedInputRejected(String),
+    /// Staged inputs changed after the launch claim; the permit is spent.
+    #[error("Forge staged input changed after launch claim: {detail}")]
+    ForgeStagedInputChanged {
+        detail: String,
+        outcome: Box<PermitOutcomeReceiptV1>,
+    },
+    /// Sandbox preparation or authority validation failed.
+    #[error("Forge sandbox: {0}")]
+    ForgeSandbox(String),
+    /// Immediate post-issue readback did not reproduce the issued permit.
+    #[error("Forge permit readback mismatch")]
+    ForgeReadbackMismatch,
 }
 
 /// Result of the shared V3 admission preamble.
@@ -505,6 +538,8 @@ pub struct RuntimeService {
     operator_approval_verifier: Option<OperatorApprovalVerifierV1>,
     production_approval_verifier: Option<ProductionApprovalVerifierV1>,
     context_authority: Option<recursive_agent_policy::ContextAuthorityAccess>,
+    /// Dedicated Forge root enrollment; exclusive with every other authority.
+    forge: Option<ForgeEnrollmentV1>,
 }
 
 impl RuntimeService {
@@ -532,6 +567,7 @@ impl RuntimeService {
             operator_approval_verifier: None,
             production_approval_verifier: None,
             context_authority: None,
+            forge: None,
         }
     }
 
@@ -543,6 +579,9 @@ impl RuntimeService {
         mut self,
         operations: Vec<OperationEnvelopeV1>,
     ) -> Result<Self, RuntimeServiceError> {
+        if self.forge.is_some() {
+            return Err(RuntimeServiceError::ForgeEnrollmentConflict);
+        }
         if operations.is_empty() || operations.len() > 2 {
             return Err(RuntimeServiceError::ClosedCommandProfileDenied);
         }
@@ -584,6 +623,9 @@ impl RuntimeService {
         &self,
         operation: &OperationEnvelopeV1,
     ) -> Result<(), RuntimeServiceError> {
+        if self.forge.is_some() {
+            return Err(RuntimeServiceError::ForgeEnrollmentConflict);
+        }
         if self
             .closed_commands
             .as_ref()
@@ -595,6 +637,9 @@ impl RuntimeService {
     }
 
     fn require_open_execution(&self) -> Result<(), RuntimeServiceError> {
+        if self.forge.is_some() {
+            return Err(RuntimeServiceError::ForgeEnrollmentConflict);
+        }
         if self.closed_commands.is_some() {
             return Err(RuntimeServiceError::ClosedCommandProfileDenied);
         }

@@ -81,6 +81,36 @@ pub struct EnforcementRecord {
     pub setup_proof_digest: Option<String>,
     pub setup_proof_verified: bool,
     pub reason_code: Option<SandboxFailureReason>,
+    /// R05 resource-scope evidence. Present only for resource-scoped (Forge)
+    /// launches; omitted from parent records so their bytes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_scope: Option<ResourceScopeEvidenceV1>,
+}
+
+/// Evidence for one runner-owned transient resource scope. The limit fields
+/// are the fixed constants of the launch layout (never caller-supplied);
+/// `limits_verified` is true only when the scope's own cgroup reported exactly
+/// these values before the payload was allowed to start. `oom_kills` and the
+/// peaks are observed after the payload exits; `None` means not observed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceScopeEvidenceV1 {
+    pub mechanism: String,
+    pub unit: String,
+    pub cgroup_path: String,
+    pub memory_max_bytes: u64,
+    pub memory_swap_max_bytes: u64,
+    pub pids_max: u64,
+    pub cpu_max: String,
+    pub scratch_tmpfs_bytes: u64,
+    /// The in-scope reporter read back exactly the configured limits from the
+    /// scope's own cgroup, and the cgroup path is the runner-chosen unit.
+    pub limits_verified: bool,
+    pub oom_kills: Option<u64>,
+    pub memory_peak_bytes: Option<u64>,
+    pub pids_peak: Option<u64>,
+    /// After the launch returned, the scope held no process (or was gone).
+    pub emptiness_proven: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +131,8 @@ pub enum SandboxFailureReason {
     LauncherTimedOut,
     UnsafeExecutable,
     AuthorizationExpired,
+    ResourceScopeUnavailable,
+    ResourceScopeUnverified,
     SeccompGenerationFailed,
     DescriptorTransferFailed,
 }
@@ -145,6 +177,8 @@ pub enum SandboxError {
     UnsupportedPlatform { enforcement: Box<EnforcementRecord> },
     #[error("sandbox io failed: {0}")]
     Io(String),
+    #[error("resource scope unavailable: {0}")]
+    ResourceScopeUnavailable(String),
     #[error("sandbox wait failed: {0}")]
     Wait(String),
 }

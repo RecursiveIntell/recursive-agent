@@ -206,6 +206,7 @@ fn diagnostic_enforcement() -> EnforcementRecord {
         authorization: None,
         setup_proof_digest: None,
         setup_proof_verified: false,
+        resource_scope: None,
         reason_code: Some(SandboxFailureReason::LauncherTimedOut),
     }
 }
@@ -460,6 +461,196 @@ fn network_socket_creation_receives_eperm_under_enforcement() -> TestResult {
         .denied_network_syscalls
         .iter()
         .any(|name| name == "socket"));
+    Ok(())
+}
+
+/// No launcher or authority descriptor reaches an ordinary native payload.
+/// Probes every fd 3..1024 with fstat; works without procfs.
+#[test]
+fn parent_dispatch_payload_inherits_no_descriptor() -> TestResult {
+    let spec = SandboxSpec {
+        command: canonical_system_python()?,
+        args: vec![
+            "-c".into(),
+            "import os\nopen_fds=[]\nfor fd in range(3,1024):\n try:\n  os.fstat(fd); open_fds.append(fd)\n except OSError: pass\nprint(open_fds)".into(),
+        ],
+        allowed_read_paths: vec![],
+        allowed_write_paths: vec![],
+        allow_network: false,
+        timeout_ms: 2_000,
+        max_output_bytes: 1_024,
+    };
+    let result = execute(&spec)?;
+    assert_eq!(result.enforcement.outcome, EnforcementOutcome::Enforced);
+    assert_eq!(result.exit_code, Some(0), "stderr={}", result.stderr);
+    assert_eq!(
+        result.stdout.trim(),
+        "[]",
+        "inherited fds: {}",
+        result.stdout
+    );
+    // Parent dispatch is never resource-scoped and keeps an unsized /tmp.
+    assert!(result.enforcement.resource_scope.is_none());
+    assert!(!result
+        .enforcement
+        .launcher_argv
+        .iter()
+        .any(|arg| arg == "--size"));
+    Ok(())
+}
+
+/// E-2 negative witness: an ordinary (parent-authority) native dispatch
+/// still gets an empty `/proc` and no `/proc/self/exe`.
+#[test]
+fn parent_dispatch_keeps_empty_proc() -> TestResult {
+    let spec = SandboxSpec {
+        command: canonical_system_python()?,
+        args: vec![
+            "-c".into(),
+            "import os,sys\nprint(sorted(os.listdir('/proc')))\nsys.exit(0 if not os.path.exists('/proc/self/exe') else 3)".into(),
+        ],
+        allowed_read_paths: vec![],
+        allowed_write_paths: vec![],
+        allow_network: false,
+        timeout_ms: 2_000,
+        max_output_bytes: 1_024,
+    };
+    let result = execute(&spec)?;
+    assert_eq!(result.enforcement.outcome, EnforcementOutcome::Enforced);
+    assert_eq!(
+        result.exit_code,
+        Some(0),
+        "stdout={} stderr={}",
+        result.stdout,
+        result.stderr
+    );
+    assert_eq!(result.stdout.trim(), "[]");
+    let argv = &result.enforcement.launcher_argv;
+    assert!(argv.windows(2).any(|w| w[0] == "--dir" && w[1] == "/proc"));
+    assert!(!argv.iter().any(|arg| arg == "--proc"));
+    assert!(argv.iter().any(|arg| arg == "--share-net"));
+    assert_eq!(
+        result.enforcement.network_mechanism.as_deref(),
+        Some("shared_host_network_seccomp_socket_denial_v2_af_unix_pair")
+    );
+    Ok(())
+}
+
+/// B-narrow (R03 C3) negative witness, under real enforcement: every
+/// non-AF_UNIX `socketpair`, `socket()` of every family, and the
+/// address-carrying forms on an AF_UNIX pair answer EPERM.
+#[test]
+fn b_narrow_keeps_every_network_capable_form_denied() -> TestResult {
+    let script = "import errno, socket, sys
+bad = []
+def denied(label, fn):
+    try:
+        fn()
+        bad.append((label, 'allowed'))
+    except OSError as e:
+        if e.errno != errno.EPERM:
+            bad.append((label, e.errno))
+for fam in (socket.AF_UNIX, socket.AF_INET, socket.AF_INET6, socket.AF_NETLINK, socket.AF_PACKET):
+    denied(('socket', int(fam)), lambda fam=fam: socket.socket(fam, socket.SOCK_STREAM))
+for fam in (socket.AF_INET, socket.AF_INET6, socket.AF_NETLINK, socket.AF_PACKET):
+    denied(('socketpair', int(fam)), lambda fam=fam: socket.socketpair(fam, socket.SOCK_STREAM))
+a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+a.setblocking(False)
+denied('recvfrom_with_addr', lambda: a.recvfrom(1))
+denied('sendto', lambda: b.sendto(b'x', '/tmp/x'))
+denied('send_null_dest', lambda: b.send(b'x'))
+denied('sendmsg', lambda: b.sendmsg([b'x']))
+denied('recvmsg', lambda: a.recvmsg(1))
+denied('getsockname', lambda: a.getsockname())
+denied('setsockopt', lambda: a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096))
+denied('shutdown', lambda: a.shutdown(socket.SHUT_RD))
+denied('getpeername', lambda: a.getpeername())
+denied('getsockopt', lambda: a.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE))
+print(bad or 'denied')
+sys.exit(1 if bad else 0)
+";
+    let spec = SandboxSpec {
+        command: canonical_system_python()?,
+        args: vec!["-c".into(), script.into()],
+        allowed_read_paths: vec![],
+        allowed_write_paths: vec![],
+        allow_network: false,
+        timeout_ms: 5_000,
+        max_output_bytes: 4_096,
+    };
+    let result = execute(&spec)?;
+    assert_eq!(result.enforcement.outcome, EnforcementOutcome::Enforced);
+    assert_eq!(
+        result.exit_code,
+        Some(0),
+        "stdout={} stderr={}",
+        result.stdout,
+        result.stderr
+    );
+    assert_eq!(result.stdout.trim(), "denied");
+    assert_eq!(
+        result.enforcement.network_mechanism.as_deref(),
+        Some("shared_host_network_seccomp_socket_denial_v2_af_unix_pair")
+    );
+    // Exact set of unconditional denials. `socketcall` is the i386 multiplexer:
+    // libseccomp resolves the name and records a rule, which is harmless on
+    // x86_64 (foreign-arch syscalls are killed by the default bad-arch action).
+    // The two conditional rules (`socketpair`, `recvfrom`) are absent by design.
+    let expected: std::collections::BTreeSet<&str> = [
+        "socket",
+        "connect",
+        "bind",
+        "listen",
+        "accept",
+        "accept4",
+        "sendto",
+        "sendmsg",
+        "sendmmsg",
+        "recvmsg",
+        "recvmmsg",
+        "shutdown",
+        "getsockname",
+        "getpeername",
+        "setsockopt",
+        "getsockopt",
+        "socketcall",
+        "io_uring_setup",
+    ]
+    .into_iter()
+    .collect();
+    let recorded: std::collections::BTreeSet<&str> = result
+        .enforcement
+        .denied_network_syscalls
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(recorded, expected);
+    Ok(())
+}
+
+/// B-narrow positive witness: exactly the two narrow forms work inside the
+/// sandbox, so an exec'd child can report its exec errno on the CLOEXEC pair.
+#[test]
+fn b_narrow_allows_only_the_unix_pair_and_plain_recv() -> TestResult {
+    let script = "import socket, sys
+a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+import os
+os.write(b.fileno(), b'ok')
+print(a.recv(2).decode())
+";
+    let spec = SandboxSpec {
+        command: canonical_system_python()?,
+        args: vec!["-c".into(), script.into()],
+        allowed_read_paths: vec![],
+        allowed_write_paths: vec![],
+        allow_network: false,
+        timeout_ms: 5_000,
+        max_output_bytes: 1_024,
+    };
+    let result = execute(&spec)?;
+    assert_eq!(result.enforcement.outcome, EnforcementOutcome::Enforced);
+    assert_eq!(result.exit_code, Some(0), "stderr={}", result.stderr);
+    assert_eq!(result.stdout.trim(), "ok");
     Ok(())
 }
 

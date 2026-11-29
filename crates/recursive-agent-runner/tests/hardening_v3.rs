@@ -360,3 +360,108 @@ fn verified_replay_snapshot_is_immutable_bounded_and_directory_bound() -> TestRe
     );
     Ok(())
 }
+
+/// Wall time is real; every monotonic read advances by a fixed synthetic pad,
+/// so the runner's own bookkeeping between child-permit issue and consume
+/// costs a known amount regardless of host load.
+struct PaddedMonotonicClock {
+    origin: std::time::Instant,
+    pad_ms: u64,
+    calls: AtomicUsize,
+}
+
+impl PaddedMonotonicClock {
+    fn new(pad_ms: u64) -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+            pad_ms,
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Clock for PaddedMonotonicClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+
+    fn monotonic_now(&self) -> std::time::Duration {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+        self.origin.elapsed() + std::time::Duration::from_millis(self.pad_ms * call)
+    }
+}
+
+fn receipt_kinds(run_dir: &std::path::Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut kinds = Vec::new();
+    for line in std::fs::read_to_string(run_dir.join("receipts.ndjson"))?.lines() {
+        let value: serde_json::Value = serde_json::from_str(line)?;
+        kinds.push(value["kind"].as_str().unwrap_or_default().to_owned());
+    }
+    Ok(kinds)
+}
+
+/// The child permit's monotonic admission window mirrors the durable
+/// binding's own validity (`expires_at - not_before`), as the lifecycle
+/// permit already does. Runner bookkeeping between issue and consume (receipt
+/// and artifact fsyncs) must not consume a short effect budget: a 50 ms
+/// `sleep 2` step reaches dispatch and ends `TimedOut`, not `Denied`.
+#[test]
+fn runner_bookkeeping_before_dispatch_does_not_consume_the_effect_budget() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let spec = shell_run(
+        "bookkeeping-gap",
+        "/usr/bin/bash",
+        vec!["-c".into(), "sleep 2".into()],
+        50,
+        1_024,
+    );
+    let summary = run_spec_with_clock(&spec, root.path(), PaddedMonotonicClock::new(100))?;
+    let kinds = receipt_kinds(&summary.run_dir)?;
+    assert_eq!(
+        summary.terminal_state,
+        RunTerminalStateV1::TimedOut,
+        "receipts: {kinds:?}"
+    );
+    assert!(
+        kinds.iter().any(|kind| kind == "permit_consumed"),
+        "{kinds:?}"
+    );
+    assert!(
+        !kinds.iter().any(|kind| kind == "permit_rejected"),
+        "{kinds:?}"
+    );
+    Ok(())
+}
+
+/// Negative control: the admission window is the binding's validity and no
+/// wider. A gap past `timeout + 1 s` between issue and consume is still a
+/// permit rejection, before any dispatch.
+#[test]
+fn admission_gap_past_the_binding_validity_is_still_denied() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let marker = root.path().join("must-not-run");
+    let spec = shell_run(
+        "bookkeeping-gap-too-long",
+        "/usr/bin/touch",
+        vec![marker.display().to_string()],
+        50,
+        1_024,
+    );
+    let summary = run_spec_with_clock(&spec, root.path(), PaddedMonotonicClock::new(1_500))?;
+    let kinds = receipt_kinds(&summary.run_dir)?;
+    assert_eq!(
+        summary.terminal_state,
+        RunTerminalStateV1::Denied,
+        "receipts: {kinds:?}"
+    );
+    assert!(
+        kinds.iter().any(|kind| kind == "permit_rejected"),
+        "{kinds:?}"
+    );
+    assert!(
+        !kinds.iter().any(|kind| kind == "permit_consumed"),
+        "{kinds:?}"
+    );
+    assert!(!marker.exists(), "a denied step dispatched an effect");
+    Ok(())
+}

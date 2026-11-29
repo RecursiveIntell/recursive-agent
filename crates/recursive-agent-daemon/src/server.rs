@@ -579,6 +579,38 @@ fn dispatch(
                 "output": {"model": output.model, "text": output.text},
             }))
         }
+        IpcRequestV1::ForgeApprovalIssue { witness } => {
+            let permit = runtime.issue_forge_approval(witness)?;
+            Ok(serde_json::json!({
+                "request_id": request.request_id,
+                "permit_id": permit.permit_id,
+                "binding": permit.binding,
+                "executable_authority": permit.executable_authority,
+                "issuance_evidence": { "state": { "state": "issued" }, "contract": "forge_ed25519_root_v1" },
+            }))
+        }
+        IpcRequestV1::ForgeApprovalReadback {
+            permit_id,
+            request: forge_request,
+        } => {
+            let readback = runtime.read_forge_approval(permit_id, forge_request)?;
+            Ok(serde_json::json!({
+                "request_id": request.request_id,
+                "permit_id": permit_id,
+                "readback": readback,
+            }))
+        }
+        IpcRequestV1::ForgeExecute {
+            permit_id,
+            request: forge_request,
+        } => {
+            let outcome = runtime.execute_forge(permit_id, forge_request)?;
+            Ok(serde_json::json!({
+                "request_id": request.request_id,
+                "permit_id": permit_id,
+                "outcome": outcome,
+            }))
+        }
     }
 }
 

@@ -29,11 +29,13 @@ use recursive_agent_contracts::{
 };
 use recursive_agent_daemon::repo_audit::AuditLimits;
 use recursive_agent_daemon::{bind_private_socket, serve};
-use recursive_agent_policy::ProductionApprovalVerifierV1;
+use recursive_agent_policy::{
+    ForgeApprovalVerifierV1, ForgeEnrollmentEffectV1, ProductionApprovalVerifierV1,
+};
 use recursive_agent_runner::{
-    Clock, RuntimeDependencies, RuntimeLedgerDependencyV1, RuntimePolicyDependencyV1,
-    RuntimeProviderDependencyV1, RuntimeSandboxDependencyV1, RuntimeService,
-    RuntimeStoreDependencyV1,
+    Clock, ForgeEnrollmentV1, RuntimeDependencies, RuntimeLedgerDependencyV1,
+    RuntimePolicyDependencyV1, RuntimeProviderDependencyV1, RuntimeSandboxDependencyV1,
+    RuntimeService, RuntimeStoreDependencyV1,
 };
 
 #[derive(Parser, Debug)]
@@ -76,6 +78,11 @@ enum Cmd {
         /// supplied through IPC. The native authority must be initialized first.
         #[arg(long)]
         context_authority_file: Option<PathBuf>,
+        /// Strictly owned mode-0600, single-link Forge enrollment. Dedicated
+        /// effect root: incompatible with every other enrollment and requires
+        /// --max-concurrent 1.
+        #[arg(long)]
+        forge_enrollment_file: Option<PathBuf>,
     },
     /// Permanently fence a native external namespace and print its enrollment
     /// challenge. Does not enroll a controller or authorize any effect.
@@ -260,6 +267,135 @@ pub fn expand_home(path: &std::path::Path) -> PathBuf {
 const PRODUCTION_VERIFIER_ENROLLMENT_SCHEMA: &str =
     "recursive-agent.desktop-production-public-key/v1";
 const MAX_PRODUCTION_VERIFIER_ENROLLMENT_BYTES: u64 = 8 * 1024;
+const FORGE_ENROLLMENT_SCHEMA: &str = "recursive-agent.forge-enrollment/v1";
+const MAX_FORGE_ENROLLMENT_BYTES: u64 = 16 * 1024;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForgeEnrollmentFileV1 {
+    schema: String,
+    key_id: String,
+    /// Standard Base64 encoding of the exact 32-byte Ed25519 verifying key.
+    public_key: String,
+    effect: ForgeEnrollmentEffectV1,
+    executor_path: PathBuf,
+    #[serde(default)]
+    executor_args: Vec<String>,
+}
+
+fn load_forge_enrollment(
+    enrollment_path: &std::path::Path,
+) -> Result<ForgeEnrollmentV1, Box<dyn std::error::Error>> {
+    let bytes = load_bounded_enrollment(
+        enrollment_path,
+        EnrollmentPolicy {
+            max_bytes: MAX_FORGE_ENROLLMENT_BYTES,
+            exact_0600: true,
+            single_link: true,
+        },
+    )?;
+    let record: ForgeEnrollmentFileV1 = serde_json::from_slice(&bytes)?;
+    if record.schema != FORGE_ENROLLMENT_SCHEMA {
+        return Err("unsupported Forge enrollment schema".into());
+    }
+    let decoded = base64::engine::general_purpose::STANDARD.decode(record.public_key)?;
+    let public_key: [u8; 32] = decoded
+        .try_into()
+        .map_err(|_| "Forge enrollment public key must be exactly 32 bytes")?;
+    let executor_path = record
+        .executor_path
+        .canonicalize()?
+        .to_str()
+        .ok_or("Forge executor path must be UTF-8")?
+        .to_string();
+    Ok(ForgeEnrollmentV1 {
+        verifier: ForgeApprovalVerifierV1::from_public_key_bytes(record.key_id, public_key)?,
+        effect: record.effect,
+        executor_path,
+        executor_args: record.executor_args,
+    })
+}
+
+/// Resolve `path` to an absolute form for overlap checks: canonical if it
+/// exists, otherwise the canonical nearest existing ancestor plus the
+/// remaining components.
+fn resolve_for_overlap(path: &std::path::Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut existing = absolute.as_path();
+    let mut suffix = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(resolved) => {
+                let mut out = resolved;
+                for part in suffix.iter().rev() {
+                    out.push(part);
+                }
+                return Ok(out);
+            }
+            Err(_) => {
+                let name = existing
+                    .file_name()
+                    .ok_or("cannot resolve path for Forge overlap check")?;
+                suffix.push(name.to_os_string());
+                existing = existing
+                    .parent()
+                    .ok_or("cannot resolve path for Forge overlap check")?;
+            }
+        }
+    }
+}
+
+/// A Forge root must not contain daemon-owned state (the run root, the socket
+/// directory, or the enrollment file), and must not live inside the daemon's
+/// run root. Otherwise daemon writes would pollute scratch/staged inputs, or
+/// the executor could read or replace daemon state. An ancestor directory
+/// that merely contains both is allowed.
+fn refuse_forge_root_overlap(
+    enrollment: &ForgeEnrollmentV1,
+    run_root: &std::path::Path,
+    socket: &std::path::Path,
+    enrollment_file: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let forge_roots = [
+        &enrollment.effect.toolchain_root,
+        &enrollment.effect.staged_input_root,
+        &enrollment.effect.scratch_root,
+    ]
+    .into_iter()
+    .map(|root| resolve_for_overlap(std::path::Path::new(root)))
+    .collect::<Result<Vec<_>, _>>()?;
+    let socket_dir = socket
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let run_root = resolve_for_overlap(run_root)?;
+    let daemon_paths = [
+        ("run root", run_root.clone()),
+        ("socket directory", resolve_for_overlap(&socket_dir)?),
+        ("enrollment file", resolve_for_overlap(enrollment_file)?),
+    ];
+    for forge_root in &forge_roots {
+        for (label, daemon_path) in &daemon_paths {
+            if daemon_path.starts_with(forge_root) {
+                return Err(format!(
+                    "Forge enrollment root overlaps the daemon {label}; use disjoint directories"
+                )
+                .into());
+            }
+        }
+        if forge_root.starts_with(&run_root) {
+            return Err(
+                "Forge enrollment root overlaps the daemon run root; use disjoint directories"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -449,6 +585,7 @@ fn build_runtime(
     audit_root: Option<PathBuf>,
     production_verifier: Option<ProductionApprovalVerifierV1>,
     closed_commands: Option<Vec<OperationEnvelopeV1>>,
+    forge_enrollment: Option<ForgeEnrollmentV1>,
 ) -> Result<RuntimeService, Box<dyn std::error::Error>> {
     let mut registry = ToolRegistry::new();
     registry.register(EchoDescriptorOwner::new());
@@ -472,8 +609,12 @@ fn build_runtime(
     if let Some(operations) = closed_commands {
         runtime = runtime.with_closed_commands(operations)?;
     }
-    Ok(match production_verifier {
+    let runtime = match production_verifier {
         Some(verifier) => runtime.with_production_approval_verifier(verifier),
+        None => runtime,
+    };
+    Ok(match forge_enrollment {
+        Some(enrollment) => runtime.with_forge_enrollment(enrollment)?,
         None => runtime,
     })
 }
@@ -490,8 +631,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             production_verifier_file,
             production_write_root,
             context_authority_file,
+            forge_enrollment_file,
         } => {
             if closed_commands_file.is_some()
+                && (audit_root.is_some()
+                    || production_verifier_file.is_some()
+                    || production_write_root.is_some()
+                    || context_authority_file.is_some()
+                    || forge_enrollment_file.is_some()
+                    || max_concurrent != 1)
+            {
+                return Err(
+                    "closed commands require one connection and no other effect enrollment".into(),
+                );
+            }
+            // Forge is a dedicated effect root. Refuse on flag presence, before
+            // any other enrollment is parsed, so a conflicting configuration
+            // can never be partially loaded.
+            if forge_enrollment_file.is_some()
                 && (audit_root.is_some()
                     || production_verifier_file.is_some()
                     || production_write_root.is_some()
@@ -499,14 +656,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     || max_concurrent != 1)
             {
                 return Err(
-                    "closed commands require one connection and no other effect enrollment".into(),
+                    "Forge enrollment requires one connection and no other effect enrollment"
+                        .into(),
                 );
             }
             let closed_commands = closed_commands_file
                 .as_deref()
                 .map(load_closed_commands)
                 .transpose()?;
-            fs::create_dir_all(&root)?;
             let production_verifier = match (production_verifier_file.as_deref(), production_write_root.as_deref()) {
                 (None, None) => None,
                 (Some(enrollment), Some(target_root)) => {
@@ -516,8 +673,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "production verifier file and production write root must be configured together".into(),
                 ),
             };
-            let mut runtime =
-                build_runtime(&root, audit_root, production_verifier, closed_commands)?;
+            let forge_enrollment = forge_enrollment_file
+                .as_deref()
+                .map(load_forge_enrollment)
+                .transpose()?;
+            if let (Some(enrollment), Some(enrollment_path)) =
+                (forge_enrollment.as_ref(), forge_enrollment_file.as_deref())
+            {
+                refuse_forge_root_overlap(
+                    enrollment,
+                    &root,
+                    &expand_home(&socket),
+                    enrollment_path,
+                )?;
+            }
+            // Create the run root only after every startup refusal, so a
+            // refused configuration leaves no directory behind (for example
+            // inside an enrolled Forge scratch root).
+            fs::create_dir_all(&root)?;
+            let mut runtime = build_runtime(
+                &root,
+                audit_root,
+                production_verifier,
+                closed_commands,
+                forge_enrollment,
+            )?;
             if let Some(path) = context_authority_file {
                 runtime = runtime.with_context_authority(&load_context_authority(&path)?)?;
             }

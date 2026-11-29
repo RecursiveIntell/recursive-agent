@@ -2,12 +2,12 @@
 
 use recursive_agent_contracts::ToolCallSpecV1;
 use recursive_agent_policy::{
-    AuthorizedContextEvidenceV1, DurablePermitStore, ExecutableAuthorityV1, PermitEvidenceStateV1,
-    PermitEvidenceV1,
+    AuthorizedContextEvidenceV1, DurablePermitStore, ExecutableAuthorityV1, ForgeLaunchClaimV1,
+    PermitEvidenceStateV1, PermitEvidenceV1,
 };
 use recursive_agent_sandbox::{
-    EnforcementOutcome, EnforcementRecord, OperationRootEvidence, SandboxError,
-    SandboxFailureReason, SandboxMechanism, SandboxResult, SandboxSpec,
+    EnforcementOutcome, EnforcementRecord, OperationRootEvidence, ResourceScopeEvidenceV1,
+    SandboxError, SandboxFailureReason, SandboxMechanism, SandboxResult, SandboxSpec,
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -28,6 +28,40 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const DEFAULT_LAUNCHER: &str = "/usr/bin/bwrap";
+/// R05 resource owner for Forge-root launches (P3).
+const SCOPE_LAUNCHER: &str = "/usr/bin/systemd-run";
+const RESOURCE_MECHANISM: &str = "systemd_user_scope_v1";
+/// Fixed Forge ceilings (constants of the Forge layout, never read from the
+/// request or the enrollment). Sizing evidence: a fmt+clippy+test run of a
+/// small crate peaked at 66 MiB and 30 tasks (evidence/p3/sizing.txt).
+const FORGE_MEMORY_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const FORGE_PIDS_MAX: u64 = 256;
+const FORGE_CPU_QUOTA_PERCENT: u64 = 200;
+const FORGE_TMP_BYTES: u64 = 512 * 1024 * 1024;
+/// Bound on proving the scope empty after the launch returns.
+const SCOPE_EMPTY_DEADLINE: Duration = Duration::from_secs(3);
+/// Runs inside the scope, before bwrap. Reports the scope's own cgroup path
+/// and limits on a private report fd and refuses (exit 126, bwrap never
+/// executed) unless they equal the runner's expected values exactly. Only
+/// then runs bwrap with the report fd and the systemd-run fd closed, and
+/// reports exit status, oom kills and peaks.
+/// Arguments: nonce, report fd, bwrap fd, systemd-run fd, the five expected
+/// values (cgroup path, memory.max, memory.swap.max, pids.max, cpu.max), bwrap
+/// argv. Every value is runner-rendered; nothing caller-supplied reaches this.
+const SCOPE_INIT_SCRIPT: &str = r#"set -u
+nonce=$1; rfd=$2; bfd=$3; sfd=$4; ecg=$5; emem=$6; eswap=$7; epids=$8; ecpu=$9; shift 9
+case "$rfd$bfd$sfd" in ''|*[!0-9]*) exit 125 ;; esac
+cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
+d=/sys/fs/cgroup$cg
+mem=$(cat "$d/memory.max" 2>/dev/null); swp=$(cat "$d/memory.swap.max" 2>/dev/null)
+pids=$(cat "$d/pids.max" 2>/dev/null); cpu=$(cat "$d/cpu.max" 2>/dev/null)
+printf '%s pre|%s|%s|%s|%s|%s\n' "$nonce" "$cg" "$mem" "$swp" "$pids" "$cpu" >&"$rfd" || exit 125
+[ "$cg" = "$ecg" ] && [ "$mem" = "$emem" ] && [ "$swp" = "$eswap" ] && [ "$pids" = "$epids" ] && [ "$cpu" = "$ecpu" ] || exit 126
+eval "\"/proc/self/fd/$bfd\" \"\$@\" $rfd>&- $sfd<&-"
+rc=$?
+printf '%s post|%s|%s|%s|%s\n' "$nonce" "$rc" "$(sed -n 's/^oom_kill //p' "$d/memory.events")" "$(cat "$d/memory.peak")" "$(cat "$d/pids.peak")" >&"$rfd"
+exit "$rc"
+"#;
 const BASH_TRAMPOLINE: &str = "/usr/bin/bash";
 const FD_HYGIENE_SCRIPT: &str = r#"set -eu
 preserved_fds=$1
@@ -75,6 +109,65 @@ const NETWORK_SYSCALLS: &[&str] = &[
     "socketcall",
     "io_uring_setup",
 ];
+/// Versioned network mechanism. v2 (R03 C3, operator-approved B-narrow) keeps
+/// every NETWORK_SYSCALLS entry denied except two argument-conditional forms
+/// Rust std's fork/exec spawn path needs for its CLOEXEC error channel:
+/// `socketpair(AF_UNIX, ..)` and `recvfrom(.., src_addr = NULL, ..)` (plain
+/// `recv`). Neither can create an addressable endpoint: `socket()` of every
+/// family, `bind`, `connect`, `listen`, `accept*`, `sendto`, `sendmsg`,
+/// address-carrying `recvfrom` and `recvmsg` stay EPERM.
+const NETWORK_MECHANISM: &str = "shared_host_network_seccomp_socket_denial_v2_af_unix_pair";
+/// Procfs and namespace layout inside the sandbox (R03 E-2, operator-approved,
+/// Forge-only).
+///
+/// Every dispatch keeps the historical empty `/proc` directory and the shared
+/// host network namespace (seccomp supplies the network denial) except a
+/// consumed Forge-root claim, which gets a fresh procfs instance inside a
+/// private PID *and* private network namespace. Both are required: procfs
+/// shows the network namespace of the mounting process, so with a shared
+/// network namespace `/proc/net/{unix,tcp,route}` would expose host sockets
+/// and routes (re-review E2-1, measured). With a private one they are empty.
+/// The user namespace makes host-global `/proc/sys` and `/proc/sysrq-trigger`
+/// unwritable. The Rust toolchain needs procfs: glibc expands `$ORIGIN`
+/// RUNPATHs and `std::env::current_exe()` reads `/proc/self/exe`. The layout
+/// is derived from the dispatch authority, never from caller-supplied spec
+/// fields, and is bound into the policy digest. Still readable and accepted as
+/// LOW: `/proc/self/mountinfo` (host device and subvolume names),
+/// `/proc/kallsyms` names with zeroed addresses, `/proc/config.gz`,
+/// `/proc/modules`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProcfsLayout {
+    /// `--dir /proc`: an empty directory, no procfs; shared network namespace.
+    EmptyDirV1,
+    /// `--proc /proc` under mandatory private PID and network namespaces.
+    PrivatePidNetNamespaceV2,
+}
+
+/// Network mechanism label for the Forge layout: a private network namespace
+/// plus the unchanged v2 seccomp socket denial.
+const FORGE_NETWORK_MECHANISM: &str =
+    "private_network_namespace_and_seccomp_socket_denial_v2_af_unix_pair";
+
+impl ProcfsLayout {
+    /// Only the Forge layout runs inside a resource scope (P3, R05).
+    fn resource_scoped(self) -> bool {
+        matches!(self, Self::PrivatePidNetNamespaceV2)
+    }
+
+    fn network_mechanism(self) -> &'static str {
+        match self {
+            Self::EmptyDirV1 => NETWORK_MECHANISM,
+            Self::PrivatePidNetNamespaceV2 => FORGE_NETWORK_MECHANISM,
+        }
+    }
+}
+/// `(syscall, argument index, value)`: the syscall is denied unless argument
+/// `index` equals `value`. These are the only conditional rules.
+const NARROW_NETWORK_EXCEPTIONS: &[(&str, u32, u64)] = &[
+    ("socketpair", 0, nix::libc::AF_UNIX as u64),
+    ("recvfrom", 4, 0),
+];
 
 #[derive(Debug)]
 pub(super) struct DispatchToken {
@@ -82,7 +175,19 @@ pub(super) struct DispatchToken {
     started: Instant,
     trusted_started_at: chrono::DateTime<chrono::Utc>,
     parent_store: DurablePermitStore,
-    parent_monotonic_deadline: Instant,
+    authority: DispatchAuthority,
+}
+
+#[derive(Debug)]
+enum DispatchAuthority {
+    Parent {
+        monotonic_deadline: Instant,
+    },
+    ForgeRoot {
+        claim: ForgeLaunchClaimV1,
+        preflight_receipt_digest: recursive_agent_contracts::ContentDigest,
+        monotonic_deadline: Instant,
+    },
 }
 
 impl DispatchToken {
@@ -107,7 +212,56 @@ impl DispatchToken {
             started: Instant::now(),
             trusted_started_at,
             parent_store,
-            parent_monotonic_deadline,
+            authority: DispatchAuthority::Parent {
+                monotonic_deadline: parent_monotonic_deadline,
+            },
+        })
+    }
+
+    pub(super) fn from_forge_claim(
+        evidence: PermitEvidenceV1,
+        parent_store: DurablePermitStore,
+        claim: ForgeLaunchClaimV1,
+    ) -> Result<Self, SandboxError> {
+        evidence
+            .validate()
+            .map_err(|error| SandboxError::AuthorizationDenied(error.to_string()))?;
+        let trusted_started_at = match &evidence.state {
+            PermitEvidenceStateV1::Consumed { at } => *at,
+            _ => {
+                return Err(SandboxError::AuthorizationDenied(
+                    "Forge dispatch requires durable consumed permit evidence".into(),
+                ));
+            }
+        };
+        if evidence.binding.tool != recursive_agent_policy::FORGE_EXECUTE_TOOL
+            || evidence.binding.policy_version
+                != recursive_agent_policy::FORGE_APPROVAL_POLICY_VERSION_V1
+            || !evidence
+                .binding
+                .effect
+                .scope_name
+                .starts_with("forge-approval:")
+            || evidence.binding.parent_permit_id.is_some()
+            || evidence.binding.parent_operation_id.is_some()
+            || claim.permit_id() != &evidence.permit_id
+        {
+            return Err(SandboxError::AuthorizationDenied(
+                "Forge launch claim does not bind a Forge root permit".into(),
+            ));
+        }
+        let preflight_receipt_digest = claim.preflight_receipt_digest().clone();
+        let monotonic_deadline = claim.monotonic_deadline();
+        Ok(Self {
+            evidence,
+            started: Instant::now(),
+            trusted_started_at,
+            parent_store,
+            authority: DispatchAuthority::ForgeRoot {
+                claim,
+                preflight_receipt_digest,
+                monotonic_deadline,
+            },
         })
     }
 
@@ -168,14 +322,73 @@ impl DispatchToken {
         Ok(())
     }
 
+    fn validate_forge_dispatch(
+        &self,
+        call: &ToolCallSpecV1,
+        read_roots: &[String],
+        write_roots: &[String],
+        network_allowed: bool,
+        timeout_ms: u64,
+        max_output_bytes: u64,
+    ) -> Result<(), SandboxError> {
+        self.validate_call(call)?;
+        let binding = self.binding();
+        if call.tool != recursive_agent_policy::FORGE_EXECUTE_TOOL
+            || binding.policy_version != recursive_agent_policy::FORGE_APPROVAL_POLICY_VERSION_V1
+            || !binding.effect.scope_name.starts_with("forge-approval:")
+            || binding.parent_permit_id.is_some()
+            || binding.parent_operation_id.is_some()
+            || binding.effect.read_roots != read_roots
+            || binding.effect.write_roots != write_roots
+            || binding.effect.network_allowed != network_allowed
+        {
+            return Err(SandboxError::AuthorizationDenied(
+                "Forge dispatch does not match the consumed effect binding".into(),
+            ));
+        }
+        if network_allowed {
+            return Err(SandboxError::NetworkForbidden);
+        }
+        if timeout_ms == 0
+            || timeout_ms > binding.budget.max_wall_time_ms
+            || max_output_bytes == 0
+            || max_output_bytes > binding.budget.max_output_bytes
+        {
+            return Err(SandboxError::AuthorizationDenied(
+                "Forge dispatch exceeds consumed permit budget".into(),
+            ));
+        }
+        if !matches!(self.authority, DispatchAuthority::ForgeRoot { .. }) {
+            return Err(SandboxError::AuthorizationDenied(
+                "Forge dispatch requires explicit root authority".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The only source of the procfs layout. A parent dispatch can never
+    /// obtain procfs; only a Forge-root token minted from a durable launch
+    /// claim can.
+    pub(crate) fn procfs_layout(&self) -> ProcfsLayout {
+        match self.authority {
+            DispatchAuthority::Parent { .. } => ProcfsLayout::EmptyDirV1,
+            DispatchAuthority::ForgeRoot { .. } => ProcfsLayout::PrivatePidNetNamespaceV2,
+        }
+    }
+
     fn remaining_wall_time(&self) -> Result<Duration, SandboxError> {
         let child_remaining = Duration::from_millis(self.binding().budget.max_wall_time_ms)
             .checked_sub(self.started.elapsed())
             .ok_or_else(|| {
                 SandboxError::AuthorizationDenied("authorized wall-time budget is exhausted".into())
             })?;
-        let parent_remaining = self
-            .parent_monotonic_deadline
+        let monotonic_deadline = match &self.authority {
+            DispatchAuthority::Parent { monotonic_deadline }
+            | DispatchAuthority::ForgeRoot {
+                monotonic_deadline, ..
+            } => monotonic_deadline,
+        };
+        let parent_remaining = monotonic_deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(|| {
                 SandboxError::AuthorizationDenied("parent monotonic authority is exhausted".into())
@@ -184,7 +397,13 @@ impl DispatchToken {
     }
 
     fn validate_parent(&self) -> Result<(), SandboxError> {
-        if Instant::now() >= self.parent_monotonic_deadline {
+        let monotonic_deadline = match &self.authority {
+            DispatchAuthority::Parent { monotonic_deadline }
+            | DispatchAuthority::ForgeRoot {
+                monotonic_deadline, ..
+            } => monotonic_deadline,
+        };
+        if Instant::now() >= *monotonic_deadline {
             return Err(SandboxError::AuthorizationDenied(
                 "parent monotonic authority is exhausted".into(),
             ));
@@ -199,10 +418,34 @@ impl DispatchToken {
             .ok_or_else(|| {
                 SandboxError::AuthorizationDenied("trusted dispatch deadline overflow".into())
             })?;
-        self.parent_store
-            .validate_parent_authority(&self.evidence.permit_id, trusted_now)
-            .map(|_| ())
-            .map_err(|error| SandboxError::AuthorizationDenied(error.to_string()))
+        match &self.authority {
+            DispatchAuthority::Parent { .. } => self
+                .parent_store
+                .validate_parent_authority(&self.evidence.permit_id, trusted_now)
+                .map(|_| ())
+                .map_err(|error| SandboxError::AuthorizationDenied(error.to_string())),
+            DispatchAuthority::ForgeRoot {
+                claim,
+                preflight_receipt_digest,
+                ..
+            } => {
+                if claim.permit_id() != &self.evidence.permit_id
+                    || claim.preflight_receipt_digest() != preflight_receipt_digest
+                {
+                    return Err(SandboxError::AuthorizationDenied(
+                        "Forge launch claim identity changed".into(),
+                    ));
+                }
+                self.parent_store
+                    .validate_forge_root_authority(
+                        &self.evidence.permit_id,
+                        preflight_receipt_digest,
+                        || trusted_now,
+                    )
+                    .map(|_| ())
+                    .map_err(|error| SandboxError::AuthorizationDenied(error.to_string()))
+            }
+        }
     }
 
     fn evidence(&self) -> Result<AuthorizedContextEvidenceV1, SandboxError> {
@@ -268,6 +511,7 @@ struct PreparedSpec {
     write_roots: Vec<PinnedSource>,
     runtime_roots: Vec<PinnedSource>,
     policy_digest: String,
+    procfs_layout: Option<ProcfsLayout>,
 }
 
 #[derive(Debug)]
@@ -275,12 +519,15 @@ pub(super) struct PreparedDispatch {
     prepared: PreparedSpec,
     launcher: PinnedSource,
     bash: PinnedSource,
+    /// Pinned `systemd-run`, present only for a resource-scoped (Forge) dispatch.
+    scope_launcher: Option<PinnedSource>,
 }
 
 impl PreparedDispatch {
     pub(super) fn executable_authority(&self) -> Vec<ExecutableAuthorityV1> {
         [&self.launcher, &self.bash, &self.prepared.command]
             .into_iter()
+            .chain(self.scope_launcher.as_ref())
             .filter_map(|source| source.executable_authority.clone())
             .collect()
     }
@@ -480,6 +727,34 @@ pub(super) fn execute(
             spec.max_output_bytes,
         )
         .map_err(|error| SandboxError::AuthorizationDenied(error.to_string()))?;
+    execute_validated(spec, context, prepared)
+}
+
+pub(super) fn execute_forge(
+    spec: &SandboxSpec,
+    call: &ToolCallSpecV1,
+    context: DispatchToken,
+    prepared: PreparedDispatch,
+) -> Result<SandboxResult, SandboxError> {
+    validate_timeout_and_command(spec)?;
+    context
+        .validate_forge_dispatch(
+            call,
+            &spec.allowed_read_paths,
+            &spec.allowed_write_paths,
+            spec.allow_network,
+            spec.timeout_ms,
+            spec.max_output_bytes,
+        )
+        .map_err(|error| SandboxError::AuthorizationDenied(error.to_string()))?;
+    execute_validated(spec, context, prepared)
+}
+
+fn execute_validated(
+    spec: &SandboxSpec,
+    context: DispatchToken,
+    prepared: PreparedDispatch,
+) -> Result<SandboxResult, SandboxError> {
     if spec.allow_network {
         return Err(SandboxError::NetworkForbidden);
     }
@@ -518,6 +793,7 @@ fn execute_prepared_runtime(
         prepared,
         launcher: pinned_launcher,
         bash,
+        scope_launcher,
     } = dispatch;
     #[cfg(not(target_os = "linux"))]
     {
@@ -540,6 +816,7 @@ fn execute_prepared_runtime(
             prepared,
             pinned_launcher,
             bash,
+            scope_launcher,
             start,
             authorization,
             context,
@@ -572,6 +849,29 @@ pub(super) fn prepare_authority(spec: &SandboxSpec) -> Result<PreparedDispatch, 
         prepared,
         launcher,
         bash,
+        scope_launcher: None,
+    })
+}
+
+/// Forge-root preparation: additionally pins , so a swap after
+/// issue changes the executable authority and refuses before consumption.
+pub(super) fn prepare_forge_authority(
+    spec: &SandboxSpec,
+) -> Result<PreparedDispatch, SandboxError> {
+    validate_timeout_and_command(spec)?;
+    let prepared = prepare(spec)?;
+    let launcher = pin_trusted_executable(Path::new(DEFAULT_LAUNCHER), "bubblewrap")?;
+    let bash = pin_trusted_executable(Path::new(BASH_TRAMPOLINE), "bash_trampoline")?;
+    check_user_manager(&forge_runtime_dir()?)?;
+    let scope_launcher = Some(pin_trusted_executable(
+        Path::new(SCOPE_LAUNCHER),
+        "resource_scope_launcher",
+    )?);
+    Ok(PreparedDispatch {
+        prepared,
+        launcher,
+        bash,
+        scope_launcher,
     })
 }
 
@@ -603,6 +903,7 @@ fn prepare(spec: &SandboxSpec) -> Result<PreparedSpec, SandboxError> {
         write_roots,
         runtime_roots,
         policy_digest,
+        procfs_layout: None,
     })
 }
 
@@ -815,19 +1116,47 @@ fn hash_executable(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn execute_linux(
     spec: &SandboxSpec,
     mut prepared: PreparedSpec,
     bwrap: PinnedSource,
     init: PinnedSource,
+    scope_launcher: Option<PinnedSource>,
     start: Instant,
     authorization: AuthorizedContextEvidenceV1,
     context: DispatchToken,
 ) -> Result<SandboxResult, SandboxError> {
     let launcher = Path::new(DEFAULT_LAUNCHER);
     let deadline = start + Duration::from_millis(spec.timeout_ms);
+    // Bind the authority-derived layout before any failure record can be
+    // produced, so a pre-launch failure is never digest-identical across
+    // layouts (re-review P4-1). Replaced by the full effective digest below.
+    let procfs = context.procfs_layout();
+    #[derive(Serialize)]
+    struct PreLaunchPolicy<'a> {
+        declared_digest: &'a str,
+        procfs_layout: ProcfsLayout,
+        network_mechanism: &'a str,
+    }
+    prepared.policy_digest = recursive_agent_contracts::content_digest(&PreLaunchPolicy {
+        declared_digest: &prepared.policy_digest,
+        procfs_layout: procfs,
+        network_mechanism: procfs.network_mechanism(),
+    })
+    .map_err(|error| SandboxError::Io(error.to_string()))?
+    .to_string();
+    prepared.procfs_layout = Some(procfs);
+    if procfs.resource_scoped() != scope_launcher.is_some() {
+        return Err(SandboxError::AuthorizationDenied(
+            "resource scope launcher does not match the authority-derived layout".into(),
+        ));
+    }
     context.validate_parent()?;
-    for source in [&bwrap, &init, &prepared.command] {
+    for source in [&bwrap, &init, &prepared.command]
+        .into_iter()
+        .chain(scope_launcher.as_ref())
+    {
         validate_source_still_named(source)?;
     }
     let version = probe_version(&init, &bwrap, deadline).map_err(|reason| {
@@ -872,7 +1201,15 @@ fn execute_linux(
         })?,
     );
     let nonce = setup_nonce()?;
-    let argv = build_argv(spec, &prepared, &init, seccomp.as_ref(), &nonce)?;
+    let argv = build_argv(
+        spec,
+        &prepared,
+        &init,
+        seccomp.as_ref(),
+        &nonce,
+        procfs,
+        &[bwrap.file.as_raw_fd()],
+    )?;
     #[derive(Serialize)]
     struct EffectivePolicy<'a> {
         declared: &'a SandboxSpec,
@@ -885,9 +1222,12 @@ fn execute_linux(
         launcher_identity: &'a str,
         launcher_byte_digest: &'a recursive_agent_contracts::ContentDigest,
         network_mechanism: &'a str,
+        procfs_layout: ProcfsLayout,
         seccomp_policy_digest: Option<&'a str>,
         authorization_binding_digest: &'a recursive_agent_contracts::ContentDigest,
         setup_proof_digest: recursive_agent_contracts::ContentDigest,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resource_policy: Option<ForgeResourcePolicy>,
     }
     let read_root_material = prepared
         .read_roots
@@ -936,10 +1276,14 @@ fn execute_linux(
         bash_trampoline_byte_digest: &bash_authority.byte_digest,
         launcher_identity: &bwrap.identity,
         launcher_byte_digest: &launcher_authority.byte_digest,
-        network_mechanism: "shared_host_network_seccomp_socket_denial",
+        network_mechanism: procfs.network_mechanism(),
+        procfs_layout: procfs,
         seccomp_policy_digest: seccomp.as_ref().map(|policy| policy.digest.as_str()),
         authorization_binding_digest: &authorization.binding_digest,
         setup_proof_digest: recursive_agent_contracts::ContentDigest::compute(nonce.as_bytes()),
+        resource_policy: procfs
+            .resource_scoped()
+            .then_some(ForgeResourcePolicy::FIXED),
     })
     .map_err(|error| SandboxError::Io(error.to_string()))?
     .to_string();
@@ -987,17 +1331,50 @@ fn execute_linux(
     if let Some(policy) = &seccomp {
         preserved.push(&policy.file);
     }
-    let child = spawn_bash_trampoline(&init, &bwrap, &preserved, &argv).map_err(|_| {
-        SandboxError::SetupFailed {
-            enforcement: Box::new(failed_record(
-                &prepared,
-                launcher,
-                Some(version.clone()),
-                argv.clone(),
-                SandboxFailureReason::LauncherSetupFailed,
-                EnforcementOutcome::Failed,
-            )),
+    let mut scope = match (&scope_launcher, procfs.resource_scoped()) {
+        (Some(_), true) => Some(ForgeScope::prepare(&nonce).map_err(|error| {
+            let _ = error;
+            SandboxError::SetupFailed {
+                enforcement: Box::new(failed_record(
+                    &prepared,
+                    launcher,
+                    Some(version.clone()),
+                    argv.clone(),
+                    SandboxFailureReason::ResourceScopeUnavailable,
+                    EnforcementOutcome::Unavailable,
+                )),
+            }
+        })?),
+        _ => None,
+    };
+    let spawned = match (scope.as_mut(), scope_launcher.as_ref()) {
+        (Some(forge_scope), Some(scope_source)) => {
+            let report_write = forge_scope
+                .report_write
+                .take()
+                .ok_or_else(|| SandboxError::Io("scope report pipe already consumed".into()))?;
+            let mut keep = preserved.clone();
+            keep.push(&bwrap.file);
+            keep.push(&report_write);
+            let scope_argv =
+                forge_scope.argv(&init, &bwrap, scope_source, &report_write, &nonce, &argv);
+            let env = [format!("XDG_RUNTIME_DIR={}", forge_scope.runtime_dir)];
+            let result = spawn_bash_trampoline(&init, scope_source, &keep, &scope_argv, &env);
+            drop(keep);
+            drop(report_write);
+            result
         }
+        _ => spawn_bash_trampoline(&init, &bwrap, &preserved, &argv, &[]),
+    };
+    let child = spawned.map_err(|_| SandboxError::SetupFailed {
+        enforcement: Box::new(failed_record(
+            &prepared,
+            launcher,
+            Some(version.clone()),
+            argv.clone(),
+            SandboxFailureReason::LauncherSetupFailed,
+            EnforcementOutcome::Failed,
+        )),
     })?;
     #[cfg(test)]
     run_post_spawn_test_hook(&context);
@@ -1019,41 +1396,68 @@ fn execute_linux(
                 EnforcementOutcome::Failed,
             )),
         })?;
-    let mut output = match supervise(child, deadline, output_limit, stderr_limit, Some(&context)) {
+    let supervised = supervise(child, deadline, output_limit, stderr_limit, Some(&context));
+    // The scope is the kill domain: whatever happened, prove it empty before
+    // any outcome is reported.
+    let scope_evidence = scope
+        .as_ref()
+        .map(|forge_scope| forge_scope.finalize(&nonce));
+    let mut output = match supervised {
         Ok(output) => output,
         Err(_) => {
-            return Err(SandboxError::SetupFailed {
-                enforcement: Box::new(failed_record(
-                    &prepared,
-                    launcher,
-                    Some(version),
-                    argv,
-                    SandboxFailureReason::LauncherTimedOut,
-                    EnforcementOutcome::Failed,
-                )),
-            });
-        }
-    };
-    if !consume_setup_proof(&mut output.stderr.bytes, &nonce) {
-        return Err(SandboxError::SetupFailed {
-            enforcement: Box::new(failed_record(
+            let mut record = failed_record(
                 &prepared,
                 launcher,
                 Some(version),
                 argv,
-                if output.timed_out {
-                    SandboxFailureReason::LauncherTimedOut
-                } else {
-                    SandboxFailureReason::LauncherSetupFailed
-                },
+                SandboxFailureReason::LauncherTimedOut,
                 EnforcementOutcome::Failed,
-            )),
+            );
+            record.resource_scope = scope_evidence;
+            return Err(SandboxError::SetupFailed {
+                enforcement: Box::new(record),
+            });
+        }
+    };
+    if !consume_setup_proof(&mut output.stderr.bytes, &nonce) {
+        let mut record = failed_record(
+            &prepared,
+            launcher,
+            Some(version),
+            argv,
+            if output.timed_out {
+                SandboxFailureReason::LauncherTimedOut
+            } else if scope_evidence
+                .as_ref()
+                .is_some_and(|evidence| !evidence.limits_verified)
+            {
+                // The in-scope reporter refuses before bwrap whenever its
+                // readback differs from the expected values the parent just
+                // compared against, so the payload never started.
+                SandboxFailureReason::ResourceScopeUnverified
+            } else {
+                SandboxFailureReason::LauncherSetupFailed
+            },
+            EnforcementOutcome::Failed,
+        );
+        record.resource_scope = scope_evidence;
+        return Err(SandboxError::SetupFailed {
+            enforcement: Box::new(record),
         });
     }
+    // A resource-scoped launch is Enforced only when the limits were read back
+    // exactly and the scope was proven empty afterwards.
+    let scope_confirmed = scope_evidence.as_ref().map_or(true, |evidence| {
+        evidence.limits_verified && evidence.emptiness_proven
+    });
     enforce_retained_limit(&mut output.stderr, output_limit);
     let enforcement = EnforcementRecord {
         mechanism: SandboxMechanism::Bubblewrap,
-        outcome: EnforcementOutcome::Enforced,
+        outcome: if scope_confirmed {
+            EnforcementOutcome::Enforced
+        } else {
+            EnforcementOutcome::Failed
+        },
         policy_digest: prepared.policy_digest,
         launcher_path: DEFAULT_LAUNCHER.into(),
         launcher_version: Some(version),
@@ -1062,7 +1466,7 @@ fn execute_linux(
         private_pid_namespace: true,
         parent_death_control: true,
         network_isolated: seccomp.is_some(),
-        network_mechanism: Some("shared_host_network_seccomp_socket_denial".into()),
+        network_mechanism: Some(procfs.network_mechanism().into()),
         seccomp_policy_digest: seccomp.as_ref().map(|policy| policy.digest.clone()),
         denied_network_syscalls: seccomp
             .as_ref()
@@ -1093,6 +1497,7 @@ fn execute_linux(
             .collect(),
         trusted_executables: [&bwrap, &init, &prepared.command]
             .into_iter()
+            .chain(scope_launcher.as_ref())
             .filter_map(|source| source.executable_authority.clone())
             .collect(),
         authorization: Some(authorization),
@@ -1100,7 +1505,8 @@ fn execute_linux(
             recursive_agent_contracts::ContentDigest::compute(nonce.as_bytes()).to_string(),
         ),
         setup_proof_verified: true,
-        reason_code: None,
+        reason_code: (!scope_confirmed).then_some(SandboxFailureReason::ResourceScopeUnverified),
+        resource_scope: scope_evidence,
     };
     let wall_time_ms = u64::try_from(start.elapsed().as_millis())
         .map_err(|_| SandboxError::Wait("wall-time observation overflow".into()))?;
@@ -1172,7 +1578,7 @@ fn probe_version(
     if let Some(version) = take_bwrap_version_test_override() {
         return Ok(version);
     }
-    let child = spawn_bash_trampoline(bash, launcher, &[], &["--version".into()])
+    let child = spawn_bash_trampoline(bash, launcher, &[], &["--version".into()], &[])
         .map_err(|_| SandboxFailureReason::DescriptorTransferFailed)?;
     let output = supervise(
         child,
@@ -1207,34 +1613,39 @@ struct SeccompPolicy {
 
 #[cfg(target_os = "linux")]
 fn build_network_seccomp() -> Result<SeccompPolicy, SandboxError> {
-    use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall};
+    use libseccomp::{ScmpAction, ScmpArgCompare, ScmpCompareOp, ScmpFilterContext, ScmpSyscall};
 
     let mut filter = ScmpFilterContext::new(ScmpAction::Allow)
         .map_err(|error| SandboxError::Io(format!("seccomp context: {error}")))?;
     let mut denied_syscalls = Vec::new();
     for name in NETWORK_SYSCALLS {
         if let Ok(syscall) = ScmpSyscall::from_name(name) {
-            filter
-                .add_rule(ScmpAction::Errno(nix::libc::EPERM), syscall)
-                .map_err(|error| SandboxError::Io(format!("seccomp rule: {error}")))?;
-            denied_syscalls.push((*name).to_string());
+            let action = ScmpAction::Errno(nix::libc::EPERM);
+            let exception = NARROW_NETWORK_EXCEPTIONS
+                .iter()
+                .find(|(exception, _, _)| exception == name);
+            let added = match exception {
+                Some((_, index, value)) => filter.add_rule_conditional(
+                    action,
+                    syscall,
+                    &[ScmpArgCompare::new(*index, ScmpCompareOp::NotEqual, *value)],
+                ),
+                None => filter.add_rule(action, syscall),
+            };
+            added.map_err(|error| SandboxError::Io(format!("seccomp rule: {error}")))?;
+            // Evidence lists only unconditional denials. The two conditional
+            // rules are described by NETWORK_MECHANISM and the BPF digest.
+            if exception.is_none() {
+                denied_syscalls.push((*name).to_string());
+            }
         }
     }
-    for required in [
-        "socket",
-        "socketpair",
-        "connect",
-        "bind",
-        "listen",
-        "accept",
-        "sendto",
-        "sendmsg",
-        "recvfrom",
-        "recvmsg",
-        "shutdown",
-        "io_uring_setup",
-    ] {
+    for required in NETWORK_SYSCALLS {
+        let conditional = NARROW_NETWORK_EXCEPTIONS
+            .iter()
+            .any(|(exception, _, _)| exception == required);
         if ScmpSyscall::from_name(required).is_ok()
+            && !conditional
             && !denied_syscalls.iter().any(|name| name == required)
         {
             return Err(SandboxError::Io(format!(
@@ -1295,6 +1706,7 @@ fn spawn_bash_trampoline(
     launcher: &PinnedSource,
     preserved: &[&File],
     argv: &[String],
+    extra_env: &[String],
 ) -> Result<ChildGuard, SandboxError> {
     use nix::fcntl::OFlag;
     use nix::spawn::{self, PosixSpawnAttr, PosixSpawnFileActions};
@@ -1330,9 +1742,6 @@ fn spawn_bash_trampoline(
         ));
     }
     for fd in &transferred {
-        // Austin Group Issue 411 requires a same-FD adddup2 spawn action to
-        // clear FD_CLOEXEC in the child even though raw dup2(fd, fd) would not.
-        // The parent descriptor flags are never modified.
         actions
             .add_dup2(*fd, *fd)
             .map_err(|error| SandboxError::Io(error.to_string()))?;
@@ -1368,6 +1777,8 @@ fn spawn_bash_trampoline(
         .map_err(|_| SandboxError::Io("launcher argument contains NUL".into()))?;
     let env = ["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C"]
         .into_iter()
+        .map(str::to_owned)
+        .chain(extra_env.iter().cloned())
         .map(CString::new)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| SandboxError::Io("fixed launcher environment contains NUL".into()))?;
@@ -1407,6 +1818,84 @@ fn consume_setup_proof(bytes: &mut Vec<u8>, nonce: &str) -> bool {
     true
 }
 
+/// Refuse any argv whose namespace and procfs shape disagrees with the
+/// authority-derived layout. Only the option list before the first `--` is
+/// considered, and it is parsed as (flag, operands) so an operand that happens
+/// to spell a flag cannot satisfy or defeat the check.
+fn require_pid_namespace_for_procfs(
+    argv: &[String],
+    procfs: ProcfsLayout,
+) -> Result<(), SandboxError> {
+    let refuse = |why: &str| Err(SandboxError::Io(format!("sandbox layout refused: {why}")));
+    // Operand counts for every flag `build_argv` can emit before `--`.
+    fn operands(flag: &str) -> Option<usize> {
+        Some(match flag {
+            "--unshare-all" | "--share-net" | "--die-with-parent" | "--new-session"
+            | "--clearenv" => 0,
+            "--tmpfs" | "--dir" | "--dev" | "--proc" | "--seccomp" | "--size" => 1,
+            "--setenv" | "--symlink" | "--ro-bind-fd" | "--bind-fd" => 2,
+            _ => return None,
+        })
+    }
+    let mut index = 0;
+    let mut first = None;
+    let (mut unshare_all, mut share_net) = (false, false);
+    let mut proc_mounts = Vec::new();
+    let mut proc_dirs = 0;
+    while index < argv.len() && argv[index] != "--" {
+        let flag = argv[index].as_str();
+        let Some(count) = operands(flag) else {
+            return refuse(&format!("unknown launcher option {flag}"));
+        };
+        let args = argv
+            .get(index + 1..index + 1 + count)
+            .ok_or_else(|| SandboxError::Io("sandbox layout refused: truncated option".into()))?;
+        first.get_or_insert(flag);
+        match flag {
+            "--unshare-all" => unshare_all = true,
+            "--share-net" => share_net = true,
+            "--proc" => proc_mounts.push(args[0].as_str()),
+            "--dir" if args[0] == "/proc" => proc_dirs += 1,
+            _ => {}
+        }
+        // No other option may mount onto /proc or beneath it.
+        let target = match count {
+            1 if !matches!(flag, "--seccomp" | "--size") => Some(args[0].as_str()),
+            2 if flag != "--setenv" => Some(args[1].as_str()),
+            _ => None,
+        };
+        if let Some(target) = target {
+            let under_proc = target == "/proc" || target.starts_with("/proc/");
+            if under_proc && !matches!(flag, "--proc" | "--dir") {
+                return refuse(&format!("{flag} targets {target}"));
+            }
+        }
+        index += 1 + count;
+    }
+    if index == argv.len() {
+        return refuse("missing payload separator");
+    }
+    if first != Some("--unshare-all") || !unshare_all {
+        return refuse("namespaces must start with --unshare-all");
+    }
+    match procfs {
+        ProcfsLayout::EmptyDirV1 => {
+            if !proc_mounts.is_empty() || proc_dirs != 1 || !share_net {
+                return refuse("empty-dir layout requires exactly --dir /proc and --share-net");
+            }
+        }
+        ProcfsLayout::PrivatePidNetNamespaceV2 => {
+            if proc_mounts != ["/proc"] || proc_dirs != 0 {
+                return refuse("Forge layout requires exactly --proc /proc");
+            }
+            if share_net {
+                return refuse("private procfs requires a private network namespace");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn build_argv(
     spec: &SandboxSpec,
@@ -1414,10 +1903,20 @@ fn build_argv(
     init: &PinnedSource,
     seccomp: Option<&SeccompPolicy>,
     nonce: &str,
+    procfs: ProcfsLayout,
+    // Launcher descriptors that are open in the payload's init (bwrap does
+    // not close inherited fds) and must be closed before the command execs.
+    close_fds: &[i32],
 ) -> Result<Vec<String>, SandboxError> {
-    let mut argv = vec![
-        "--unshare-all".into(),
-        "--share-net".into(),
+    let proc_flag = match procfs {
+        ProcfsLayout::EmptyDirV1 => "--dir",
+        ProcfsLayout::PrivatePidNetNamespaceV2 => "--proc",
+    };
+    let mut argv: Vec<String> = vec!["--unshare-all".into()];
+    if procfs == ProcfsLayout::EmptyDirV1 {
+        argv.push("--share-net".into());
+    }
+    argv.extend([
         "--die-with-parent".into(),
         "--new-session".into(),
         "--clearenv".into(),
@@ -1426,10 +1925,15 @@ fn build_argv(
         "/usr/bin".into(),
         "--tmpfs".into(),
         "/".into(),
-        "--dir".into(),
+        proc_flag.into(),
         "/proc".into(),
         "--dev".into(),
         "/dev".into(),
+    ]);
+    if procfs.resource_scoped() {
+        argv.extend(["--size".into(), FORGE_TMP_BYTES.to_string()]);
+    }
+    argv.extend([
         "--tmpfs".into(),
         "/tmp".into(),
         "--symlink".into(),
@@ -1441,7 +1945,7 @@ fn build_argv(
         "--symlink".into(),
         "usr/lib64".into(),
         "/lib64".into(),
-    ];
+    ]);
     let mut parents = BTreeSet::new();
     for source in prepared
         .read_roots
@@ -1495,12 +1999,328 @@ fn build_argv(
     argv.push("--".into());
     argv.push(path_to_string(&init.destination)?);
     argv.push("-c".into());
-    argv.push("printf '%s\\n' \"$1\" >&2; shift; exec \"$@\"".into());
+    argv.push(sandbox_init_script(close_fds)?);
     argv.push("recursive-agent-sandbox-init".into());
     argv.push(nonce.into());
     argv.push(path_to_string(&prepared.command.destination)?);
     argv.extend(spec.args.clone());
+    // Checked on the complete argv: a procfs instance outside private PID and
+    // network namespaces exposes host processes or host sockets and routes.
+    require_pid_namespace_for_procfs(&argv, procfs)?;
     Ok(argv)
+}
+
+/// Fixed resource policy of the Forge layout, bound into the effective policy
+/// digest. Never derived from the request, the enrollment or the environment.
+#[derive(Debug, Clone, Copy, Serialize)]
+struct ForgeResourcePolicy {
+    mechanism: &'static str,
+    memory_max_bytes: u64,
+    memory_swap_max_bytes: u64,
+    pids_max: u64,
+    cpu_quota_percent: u64,
+    scratch_tmpfs_bytes: u64,
+}
+
+impl ForgeResourcePolicy {
+    const FIXED: Self = Self {
+        mechanism: RESOURCE_MECHANISM,
+        memory_max_bytes: FORGE_MEMORY_MAX_BYTES,
+        memory_swap_max_bytes: 0,
+        pids_max: FORGE_PIDS_MAX,
+        cpu_quota_percent: FORGE_CPU_QUOTA_PERCENT,
+        scratch_tmpfs_bytes: FORGE_TMP_BYTES,
+    };
+
+    fn cpu_max(self) -> String {
+        format!("{} 100000", self.cpu_quota_percent * 1000)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORGE_RUNTIME_DIR_OVERRIDE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORGE_EXPECTED_PIDS_OVERRIDE: std::cell::RefCell<Option<u64>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: make the runner expect a pids.max the scope will not carry, so
+/// the in-scope reporter must refuse before bwrap is executed.
+#[cfg(test)]
+pub(crate) fn override_forge_expected_pids_for_test(pids: Option<u64>) {
+    FORGE_EXPECTED_PIDS_OVERRIDE.with(|slot| {
+        slot.replace(pids);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn override_forge_runtime_dir_for_test(dir: Option<String>) {
+    FORGE_RUNTIME_DIR_OVERRIDE.with(|slot| {
+        slot.replace(dir);
+    });
+}
+
+/// Translate `uid` through a `/proc/<pid>/uid_map` table into the parent
+/// namespace. The table is kernel-authored; an unmapped uid yields `None`.
+fn map_to_parent_uid(uid_map: &str, uid: u32) -> Option<u32> {
+    uid_map.lines().find_map(|line| {
+        let mut fields = line.split_whitespace().map(str::parse::<u32>);
+        let (Some(Ok(inside)), Some(Ok(outside)), Some(Ok(count)), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return None;
+        };
+        let offset = uid.checked_sub(inside)?;
+        (offset < count)
+            .then(|| outside.checked_add(offset))
+            .flatten()
+    })
+}
+
+/// The uid that owns the user manager. Inside a user namespace the runner's
+/// own uid is translated through the kernel's uid map; the environment is
+/// never consulted. Unmapped or unreadable fails closed.
+fn user_manager_uid() -> Result<u32, SandboxError> {
+    let uid = rustix::process::getuid().as_raw();
+    let table = std::fs::read_to_string("/proc/self/uid_map")
+        .map_err(|_| SandboxError::ResourceScopeUnavailable("uid map unreadable".into()))?;
+    map_to_parent_uid(&table, uid)
+        .ok_or_else(|| SandboxError::ResourceScopeUnavailable("runner uid is unmapped".into()))
+}
+
+/// The user manager's runtime directory, derived from the kernel uid map only
+/// (never from the inherited environment).
+fn forge_runtime_dir() -> Result<String, SandboxError> {
+    #[cfg(test)]
+    if let Some(dir) = FORGE_RUNTIME_DIR_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return Ok(dir);
+    }
+    Ok(format!("/run/user/{}", user_manager_uid()?))
+}
+
+/// Fail closed unless a private user manager is reachable for this uid.
+/// The path is named by the parent-namespace uid, but ownership is compared in
+/// this namespace's view: `stat` reports owners translated through the same
+/// uid map, so the raw `getuid()` is the matching value here.
+fn check_user_manager(runtime_dir: &str) -> Result<(), SandboxError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let uid = rustix::process::getuid().as_raw();
+    let unavailable = |why: &str| SandboxError::ResourceScopeUnavailable(why.into());
+    let dir = std::fs::symlink_metadata(runtime_dir)
+        .map_err(|_| unavailable("user runtime directory is missing"))?;
+    if !dir.is_dir() || dir.uid() != uid || dir.permissions().mode() & 0o077 != 0 {
+        return Err(unavailable(
+            "user runtime directory is not private to this uid",
+        ));
+    }
+    let socket = std::fs::symlink_metadata(Path::new(runtime_dir).join("systemd/private"))
+        .map_err(|_| unavailable("user manager socket is missing"))?;
+    if !socket.file_type().is_socket() || socket.uid() != uid {
+        return Err(unavailable("user manager socket is not owned by this uid"));
+    }
+    Ok(())
+}
+
+/// One runner-owned transient scope: unit name, its cgroup, and the private
+/// report pipe the in-scope reporter writes to.
+#[derive(Debug)]
+struct ForgeScope {
+    unit: String,
+    cgroup_rel: String,
+    cgroup_dir: PathBuf,
+    runtime_dir: String,
+    report_read: File,
+    report_write: Option<File>,
+}
+
+impl ForgeScope {
+    fn prepare(nonce: &str) -> Result<Self, SandboxError> {
+        use nix::fcntl::OFlag;
+        let runtime_dir = forge_runtime_dir()?;
+        check_user_manager(&runtime_dir)?;
+        let uid = user_manager_uid()?;
+        let token = nonce.rsplit(':').next().unwrap_or_default();
+        if token.len() < 24 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SandboxError::Io("setup nonce is not a hex token".into()));
+        }
+        let unit = format!("ra-forge-{}", &token[..24]);
+        let cgroup_rel =
+            format!("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}.scope");
+        let cgroup_dir = PathBuf::from(format!("/sys/fs/cgroup{cgroup_rel}"));
+        if cgroup_dir.exists() {
+            return Err(SandboxError::ResourceScopeUnavailable(
+                "scope unit name is already in use".into(),
+            ));
+        }
+        let (read, write) = nix::unistd::pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
+            .map_err(|error| SandboxError::Io(error.to_string()))?;
+        Ok(Self {
+            unit,
+            cgroup_rel,
+            cgroup_dir,
+            runtime_dir,
+            report_read: File::from(read),
+            report_write: Some(File::from(write)),
+        })
+    }
+
+    fn argv(
+        &self,
+        init: &PinnedSource,
+        bwrap: &PinnedSource,
+        scope_launcher: &PinnedSource,
+        report_write: &File,
+        nonce: &str,
+        bwrap_argv: &[String],
+    ) -> Vec<String> {
+        let policy = ForgeResourcePolicy::FIXED;
+        let mut argv: Vec<String> = vec![
+            "--user".into(),
+            "--scope".into(),
+            "--quiet".into(),
+            "--collect".into(),
+            format!("--unit={}", self.unit),
+            "--slice=app.slice".into(),
+            "-p".into(),
+            format!("MemoryMax={}", policy.memory_max_bytes),
+            "-p".into(),
+            "MemorySwapMax=0".into(),
+            "-p".into(),
+            format!("TasksMax={}", policy.pids_max),
+            "-p".into(),
+            format!("CPUQuota={}%", policy.cpu_quota_percent),
+            "-p".into(),
+            "OOMPolicy=continue".into(),
+            "--".into(),
+            format!("/proc/self/fd/{}", init.file.as_raw_fd()),
+            "--noprofile".into(),
+            "--norc".into(),
+            "-c".into(),
+            SCOPE_INIT_SCRIPT.into(),
+            "recursive-agent-scope-init".into(),
+            nonce.into(),
+            report_write.as_raw_fd().to_string(),
+            bwrap.file.as_raw_fd().to_string(),
+            scope_launcher.file.as_raw_fd().to_string(),
+        ];
+        argv.extend(self.expected_report());
+        argv.extend(bwrap_argv.iter().cloned());
+        argv
+    }
+
+    /// The exact readback the scope must report before bwrap may run: its own
+    /// cgroup path, then memory.max, memory.swap.max, pids.max and cpu.max.
+    /// One source for both the in-scope refusal and the parent's verification.
+    fn expected_report(&self) -> [String; 5] {
+        let policy = ForgeResourcePolicy::FIXED;
+        #[cfg(test)]
+        let pids_max = FORGE_EXPECTED_PIDS_OVERRIDE
+            .with(|slot| *slot.borrow())
+            .unwrap_or(policy.pids_max);
+        #[cfg(not(test))]
+        let pids_max = policy.pids_max;
+        [
+            self.cgroup_rel.clone(),
+            policy.memory_max_bytes.to_string(),
+            policy.memory_swap_max_bytes.to_string(),
+            pids_max.to_string(),
+            policy.cpu_max(),
+        ]
+    }
+
+    /// Read the report, verify the limits the scope actually carries, and prove
+    /// the scope empty (killing it through `cgroup.kill` if anything remains).
+    fn finalize(&self, nonce: &str) -> ResourceScopeEvidenceV1 {
+        let policy = ForgeResourcePolicy::FIXED;
+        let report = read_scope_report(&self.report_read);
+        let field = |kind: &str| -> Option<Vec<String>> {
+            let prefix = format!("{nonce} {kind}|");
+            report
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix.as_str()))
+                .map(|rest| rest.split('|').map(str::to_owned).collect())
+        };
+        let expected = self.expected_report();
+        let limits_verified =
+            field("pre").is_some_and(|pre| pre.len() == 5 && pre[..] == expected[..]);
+        let post = field("post").filter(|post| post.len() == 4);
+        let number = |index: usize| {
+            post.as_ref()
+                .and_then(|values| values[index].trim().parse::<u64>().ok())
+        };
+        ResourceScopeEvidenceV1 {
+            mechanism: RESOURCE_MECHANISM.into(),
+            unit: self.unit.clone(),
+            cgroup_path: self.cgroup_rel.clone(),
+            memory_max_bytes: policy.memory_max_bytes,
+            memory_swap_max_bytes: policy.memory_swap_max_bytes,
+            pids_max: policy.pids_max,
+            cpu_max: policy.cpu_max(),
+            scratch_tmpfs_bytes: policy.scratch_tmpfs_bytes,
+            limits_verified,
+            oom_kills: number(1),
+            memory_peak_bytes: number(2),
+            pids_peak: number(3),
+            emptiness_proven: prove_scope_empty(&self.cgroup_dir),
+        }
+    }
+}
+
+fn read_scope_report(file: &File) -> String {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    let mut reader = file;
+    while bytes.len() < 4096 {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// True once the scope's cgroup holds no process or is gone. Anything still
+/// inside is killed through the user-writable `cgroup.kill`.
+fn prove_scope_empty(cgroup_dir: &Path) -> bool {
+    let deadline = Instant::now() + SCOPE_EMPTY_DEADLINE;
+    let mut killed = false;
+    loop {
+        match std::fs::read_to_string(cgroup_dir.join("cgroup.procs")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Ok(procs) if procs.trim().is_empty() => return true,
+            Ok(_) if !killed => {
+                killed = std::fs::write(cgroup_dir.join("cgroup.kill"), b"1").is_ok();
+            }
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// In-sandbox init: print the setup nonce, then exec the command with every
+/// named launcher descriptor closed. Descriptor numbers are integers rendered
+/// by the runner, so nothing caller-supplied reaches the script text.
+fn sandbox_init_script(close_fds: &[i32]) -> Result<String, SandboxError> {
+    let mut closes = String::new();
+    for fd in close_fds {
+        if *fd <= 2 {
+            return Err(SandboxError::Io(
+                "launcher descriptor collides with standard streams".into(),
+            ));
+        }
+        closes.push_str(&format!(" {fd}<&-"));
+    }
+    Ok(format!(
+        "printf '%s\\n' \"$1\" >&2; shift; exec \"$@\"{closes}"
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -1537,7 +2357,9 @@ fn failed_record(
         private_pid_namespace: false,
         parent_death_control: false,
         network_isolated: false,
-        network_mechanism: None,
+        network_mechanism: prepared
+            .procfs_layout
+            .map(|layout| layout.network_mechanism().to_owned()),
         seccomp_policy_digest: None,
         denied_network_syscalls: Vec::new(),
         effective_operation_roots: prepared
@@ -1568,6 +2390,7 @@ fn failed_record(
         authorization: None,
         setup_proof_digest: None,
         setup_proof_verified: false,
+        resource_scope: None,
         reason_code: Some(reason),
     }
 }
@@ -1694,7 +2517,405 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> std::io::Result<BoundedO
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use chrono::{Duration as ChronoDuration, Utc};
+    use ed25519_dalek::Signer;
+    use recursive_agent_contracts::ContentDigest;
+    use recursive_agent_policy::{
+        ForgeApprovalMethodV1, ForgeApprovalRequestV1, ForgeApprovalVerifierV1,
+        ForgeApprovalWitnessV1, PermitBudgetV1, FORGE_APPROVAL_REQUEST_SCHEMA_V1,
+    };
     use std::os::unix::fs::PermissionsExt;
+
+    type ForgeDispatchFixture = (DispatchToken, ToolCallSpecV1, Vec<String>, Vec<String>);
+
+    fn forge_dispatch_fixture(
+        root: &Path,
+    ) -> Result<ForgeDispatchFixture, Box<dyn std::error::Error>> {
+        use recursive_agent_policy::DurablePermitStore;
+
+        for name in ["toolchain", "stage", "scratch", "permits"] {
+            std::fs::create_dir(root.join(name))?;
+        }
+        let enrollment = recursive_agent_policy::ForgeEnrollmentEffectV1 {
+            toolchain_root: root.join("toolchain").display().to_string(),
+            staged_input_root: root.join("stage").display().to_string(),
+            scratch_root: root.join("scratch").display().to_string(),
+        };
+        let now = Utc::now();
+        let digest = |value: &str| ContentDigest::compute(value.as_bytes());
+        let request = ForgeApprovalRequestV1 {
+            schema: FORGE_APPROVAL_REQUEST_SCHEMA_V1.into(),
+            request_id: "dispatch-test-request".into(),
+            mission_id: "dispatch-test-mission".into(),
+            task_id: "dispatch-test-task".into(),
+            source_snapshot_digest: digest("source"),
+            policy_version: "policy-test".into(),
+            policy_digest: digest("policy"),
+            case_id: "case-test".into(),
+            plan_id: "plan-test".into(),
+            target_id: "target-test".into(),
+            scope: "unit".into(),
+            method: ForgeApprovalMethodV1::PairedPatch,
+            promotion_class: "development".into(),
+            candidate_digest: digest("candidate"),
+            input_digest: digest("inputs"),
+            artifact_digests: vec![digest("candidate")],
+            intent_digest: digest("intent"),
+            budget: PermitBudgetV1 {
+                max_wall_time_ms: 30_000,
+                max_output_bytes: 4096,
+                max_artifact_bytes: 4096,
+            },
+            issued_at: now,
+            not_before: now,
+            expires_at: now + ChronoDuration::minutes(2),
+        };
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        let key_id = "dispatch-test-key";
+        let verifier = ForgeApprovalVerifierV1::from_public_key_bytes(
+            key_id.into(),
+            signing_key.verifying_key().to_bytes(),
+        )?;
+        let signature = signing_key.sign(&recursive_agent_policy::forge_approval_signing_bytes(
+            &request, key_id,
+        )?);
+        let witness = ForgeApprovalWitnessV1 {
+            request: request.clone(),
+            key_id: key_id.into(),
+            signature: signature.to_bytes().to_vec(),
+        };
+        let verified = verifier.verify_and_build_binding(&witness, now)?;
+        let enrolled = verifier.bind_enrolled_effect(&verified, &enrollment)?;
+        let permit_root = std::fs::File::open(root.join("permits"))?;
+        let store = DurablePermitStore::from_dir_fd(&permit_root)?;
+        let executor = pin_trusted_executable(Path::new("/usr/bin/bash"), "test-bash")?;
+        let executable_authority = executor
+            .executable_authority
+            .clone()
+            .ok_or("pinned bash omitted executable authority")?;
+        let permit = store.issue_forge(&enrolled, vec![executable_authority], now)?;
+        let preflight =
+            store.consume_with_preflight(&permit.permit_id, &permit.binding, Utc::now)?;
+        let claim =
+            store.claim_forge_launch(&permit.permit_id, &preflight.receipt_digest, Utc::now)?;
+        let dispatch_store =
+            DurablePermitStore::from_dir_fd(&std::fs::File::open(root.join("permits"))?)?;
+        let token = DispatchToken::from_forge_claim(preflight.evidence, dispatch_store, claim)?;
+        let call = request.execute_call()?;
+        let mut read_roots = vec![
+            enrollment.toolchain_root.clone(),
+            enrollment.staged_input_root.clone(),
+        ];
+        read_roots.sort();
+        let write_roots = vec![enrollment.scratch_root];
+        Ok((token, call, read_roots, write_roots))
+    }
+
+    #[test]
+    fn forge_root_dispatch_requires_exact_forge_authority_and_is_not_parent_authority(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let (mut token, call, read_roots, write_roots) = forge_dispatch_fixture(root.path())?;
+        token.validate_forge_dispatch(&call, &read_roots, &write_roots, false, 1000, 1024)?;
+        token.validate_parent()?;
+
+        let ordinary_store = recursive_agent_policy::DurablePermitStore::from_dir_fd(
+            &std::fs::File::open(root.path().join("permits"))?,
+        )?;
+        let forged_parent_token = DispatchToken::from_consumed(
+            token.evidence.clone(),
+            ordinary_store,
+            Instant::now() + Duration::from_secs(60),
+        )?;
+        assert!(forged_parent_token
+            .validate_forge_dispatch(&call, &read_roots, &write_roots, false, 1000, 1024)
+            .is_err());
+        assert!(forged_parent_token.validate_parent().is_err());
+
+        let mut changed_tool = call.clone();
+        changed_tool.tool = "shell".into();
+        assert!(token
+            .validate_forge_dispatch(&changed_tool, &read_roots, &write_roots, false, 1000, 1024)
+            .is_err());
+        let mut changed_args = call.clone();
+        changed_args.args = serde_json::json!({"forged": true});
+        assert!(token
+            .validate_forge_dispatch(&changed_args, &read_roots, &write_roots, false, 1000, 1024)
+            .is_err());
+        assert!(token
+            .validate_forge_dispatch(&call, &read_roots, &write_roots, true, 1000, 1024)
+            .is_err());
+        assert!(token
+            .validate_forge_dispatch(&call, &read_roots, &write_roots, false, 30_001, 1024)
+            .is_err());
+        assert!(token
+            .validate_forge_dispatch(&call, &read_roots, &write_roots, false, 1000, 4097)
+            .is_err());
+        let mut extra_read_root = read_roots.clone();
+        extra_read_root.push("/tmp/unapproved".into());
+        assert!(token
+            .validate_forge_dispatch(&call, &extra_read_root, &write_roots, false, 1000, 1024)
+            .is_err());
+        assert!(token
+            .validate_forge_dispatch(
+                &call,
+                &read_roots,
+                &["/tmp/unapproved".into()],
+                false,
+                1000,
+                1024
+            )
+            .is_err());
+        token.evidence.binding.effect.scope_name = "shell".into();
+        assert!(token
+            .validate_forge_dispatch(&call, &read_roots, &write_roots, false, 1000, 1024)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn procfs_layout_is_derived_only_from_dispatch_authority(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let (token, _, _, _) = forge_dispatch_fixture(root.path())?;
+        assert_eq!(
+            token.procfs_layout(),
+            ProcfsLayout::PrivatePidNetNamespaceV2
+        );
+        let parent = DispatchToken::from_consumed(
+            token.evidence.clone(),
+            token.parent_store.clone(),
+            Instant::now() + Duration::from_secs(5),
+        )?;
+        assert_eq!(parent.procfs_layout(), ProcfsLayout::EmptyDirV1);
+        Ok(())
+    }
+
+    #[test]
+    fn prelaunch_digest_differs_by_layout() -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Serialize)]
+        struct PreLaunchPolicy<'a> {
+            declared_digest: &'a str,
+            procfs_layout: ProcfsLayout,
+            network_mechanism: &'a str,
+        }
+        let digest = |layout: ProcfsLayout| {
+            recursive_agent_contracts::content_digest(&PreLaunchPolicy {
+                declared_digest: "same-spec",
+                procfs_layout: layout,
+                network_mechanism: layout.network_mechanism(),
+            })
+        };
+        assert_ne!(
+            digest(ProcfsLayout::EmptyDirV1)?,
+            digest(ProcfsLayout::PrivatePidNetNamespaceV2)?
+        );
+        Ok(())
+    }
+
+    /// Kill-domain witness on a real transient scope that still holds a
+    /// process the bwrap PID namespace does not cover: `prove_scope_empty`
+    /// must kill it through `cgroup.kill` and observe the scope empty.
+    #[test]
+    fn prove_scope_empty_kills_a_lingering_scope_member() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let uid = rustix::process::getuid().as_raw();
+        let unit = format!("ra-p3-killtest-{}", std::process::id());
+        let status = Command::new("/usr/bin/systemd-run")
+            .args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--slice=app.slice",
+            ])
+            .arg(format!("--unit={unit}"))
+            .args(["--", "/usr/bin/bash", "-c"])
+            .arg("/usr/bin/setsid /usr/bin/sleep 60 </dev/null >/dev/null 2>&1 & exit 0")
+            .status()?;
+        assert!(status.success());
+        let dir = PathBuf::from(format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}.scope"
+        ));
+        let procs = std::fs::read_to_string(dir.join("cgroup.procs"))?;
+        assert!(
+            !procs.trim().is_empty(),
+            "fixture scope must still hold its member"
+        );
+        assert!(prove_scope_empty(&dir), "lingering member was not killed");
+        let gone = std::fs::read_to_string(dir.join("cgroup.procs"))
+            .map_or(true, |procs| procs.trim().is_empty());
+        assert!(gone);
+        Ok(())
+    }
+
+    /// Negative control: a scope whose member cannot be killed is never
+    /// reported empty (emptiness is observed, not assumed).
+    #[test]
+    fn prove_scope_empty_reports_false_when_member_survives(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("cgroup.procs"), "4242\n")?;
+        std::fs::create_dir(dir.path().join("cgroup.kill"))?; // unwritable as a file
+        assert!(!prove_scope_empty(dir.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn uid_map_translation_is_exact_and_fails_closed() {
+        assert_eq!(
+            map_to_parent_uid("         0          0 4294967295\n", 1000),
+            Some(1000)
+        );
+        assert_eq!(
+            map_to_parent_uid("         0       1000          1\n", 0),
+            Some(1000)
+        );
+        assert_eq!(
+            map_to_parent_uid("         0       1000          1\n", 1),
+            None
+        );
+        assert_eq!(
+            map_to_parent_uid("100 200000 10\n0 1000 1\n", 105),
+            Some(200005)
+        );
+        assert_eq!(map_to_parent_uid("0 4294967295 2\n", 1), None); // overflow
+        assert_eq!(map_to_parent_uid("0 1000\n", 0), None); // malformed
+        assert_eq!(map_to_parent_uid("0 1000 1 9\n", 0), None); // extra field
+        assert_eq!(map_to_parent_uid("", 0), None);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn sandbox_init_closes_only_numeric_launcher_fds() {
+        let script = sandbox_init_script(&[13, 21]).unwrap();
+        assert!(script.ends_with("exec \"$@\" 13<&- 21<&-"), "{script}");
+        assert!(sandbox_init_script(&[2]).is_err());
+        assert!(sandbox_init_script(&[]).unwrap().ends_with("exec \"$@\""));
+    }
+
+    #[test]
+    fn procfs_guard_refuses_mismatch_and_missing_namespaces() {
+        let argv = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let forge = ProcfsLayout::PrivatePidNetNamespaceV2;
+        let plain = ProcfsLayout::EmptyDirV1;
+        let ok_forge = argv(&["--unshare-all", "--proc", "/proc", "--", "cmd"]);
+        let ok_plain = argv(&[
+            "--unshare-all",
+            "--share-net",
+            "--dir",
+            "/proc",
+            "--",
+            "cmd",
+        ]);
+        assert!(require_pid_namespace_for_procfs(&ok_forge, forge).is_ok());
+        assert!(require_pid_namespace_for_procfs(&ok_plain, plain).is_ok());
+        // Layout mismatch in either direction.
+        assert!(require_pid_namespace_for_procfs(&ok_plain, forge).is_err());
+        assert!(require_pid_namespace_for_procfs(&ok_forge, plain).is_err());
+        // Forge layout with a shared network namespace (re-review E2-1).
+        let shared = argv(&[
+            "--unshare-all",
+            "--share-net",
+            "--proc",
+            "/proc",
+            "--",
+            "cmd",
+        ]);
+        assert!(require_pid_namespace_for_procfs(&shared, forge).is_err());
+        // procfs without --unshare-all, or --unshare-all only as an operand (G-1).
+        let host = argv(&["--proc", "/proc", "--", "cmd"]);
+        assert!(require_pid_namespace_for_procfs(&host, forge).is_err());
+        let operand = argv(&[
+            "--setenv",
+            "X",
+            "--unshare-all",
+            "--proc",
+            "/proc",
+            "--",
+            "cmd",
+        ]);
+        assert!(require_pid_namespace_for_procfs(&operand, forge).is_err());
+        let smuggled = argv(&["--proc", "/proc", "--", "cmd", "--unshare-all"]);
+        assert!(require_pid_namespace_for_procfs(&smuggled, forge).is_err());
+        // procfs at another path, a second procfs, or a mount beneath /proc.
+        let elsewhere = argv(&["--unshare-all", "--proc", "/x", "--", "cmd"]);
+        assert!(require_pid_namespace_for_procfs(&elsewhere, forge).is_err());
+        let twice = argv(&[
+            "--unshare-all",
+            "--proc",
+            "/proc",
+            "--proc",
+            "/proc",
+            "--",
+            "cmd",
+        ]);
+        assert!(require_pid_namespace_for_procfs(&twice, forge).is_err());
+        let beneath = argv(&[
+            "--unshare-all",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/proc/sys",
+            "--",
+            "c",
+        ]);
+        assert!(require_pid_namespace_for_procfs(&beneath, forge).is_err());
+        // --unshare-all present but not the first option (m8).
+        let late = argv(&[
+            "--die-with-parent",
+            "--unshare-all",
+            "--proc",
+            "/proc",
+            "--",
+            "c",
+        ]);
+        assert!(require_pid_namespace_for_procfs(&late, forge).is_err());
+        // Unknown option or no separator.
+        let unknown = argv(&[
+            "--unshare-all",
+            "--bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--",
+            "c",
+        ]);
+        assert!(require_pid_namespace_for_procfs(&unknown, forge).is_err());
+        let open = argv(&["--unshare-all", "--proc", "/proc"]);
+        assert!(require_pid_namespace_for_procfs(&open, forge).is_err());
+    }
+
+    #[test]
+    fn forge_root_claim_cannot_be_paired_with_another_permits_evidence(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let left_root = tempfile::tempdir()?;
+        let right_root = tempfile::tempdir()?;
+        let (left, _, _, _) = forge_dispatch_fixture(left_root.path())?;
+        let (right, _, _, _) = forge_dispatch_fixture(right_root.path())?;
+        let DispatchToken {
+            evidence: left_evidence,
+            parent_store: left_store,
+            authority: left_authority,
+            ..
+        } = left;
+        let DispatchAuthority::ForgeRoot {
+            claim: left_claim, ..
+        } = left_authority
+        else {
+            return Err("fixture did not produce Forge-root authority".into());
+        };
+        assert!(
+            DispatchToken::from_forge_claim(right.evidence, left_store, left_claim).is_err(),
+            "a launch claim for one permit must not authorize another permit's evidence"
+        );
+        assert!(matches!(
+            left_evidence.state,
+            PermitEvidenceStateV1::Consumed { .. }
+        ));
+        Ok(())
+    }
 
     #[test]
     fn payload_marker_suffix_cannot_satisfy_setup_proof() {
@@ -1877,7 +3098,7 @@ mod tests {
         let launcher = pin_trusted_executable(Path::new(DEFAULT_LAUNCHER), "bubblewrap")?;
         let bash_fd = bash.file.as_raw_fd();
         let launcher_fd = launcher.file.as_raw_fd();
-        let child = spawn_bash_trampoline(&bash, &launcher, &[], &["--version".into()])?;
+        let child = spawn_bash_trampoline(&bash, &launcher, &[], &["--version".into()], &[])?;
 
         for source in [&bash, &launcher] {
             let flags = rustix::io::fcntl_getfd(source.file.as_fd())?;

@@ -3,6 +3,7 @@
 mod autonomous;
 mod deps;
 mod error;
+mod forge_staging;
 mod managed_admission;
 mod normal_chat;
 mod runtime;
@@ -25,12 +26,14 @@ pub use deps::{
     RuntimeStoreDependencyV1,
 };
 pub use error::RuntimeDependencyError;
+pub use forge_staging::{forge_staged_input_digests, ForgeStagingError};
 pub use managed_admission::{
     LaneRequirementV1, ManagedAdmissionConfigV1, ManagedAdmissionDomain, ManagedAdmissionError,
     ManagedAdmissionRequestV1, ManagedAdmissionSnapshotV1, ManagedBudgetV1, ManagedQueueClassV1,
     ManagedReservation, ManagedUsageV1, PROVIDER_LANE, SANDBOX_PROCESS_LANE, TOOL_LANE,
 };
 pub use runtime::{
+    ForgeApprovalReadbackV1, ForgeEnrollmentV1, ForgeExecutionOutcomeV1, ForgeExecutionStatusV1,
     NativeOperationExecutor, RecordedProviderOutputV3, RuntimeCancelResultV1, RuntimeHandleV1,
     RuntimeLiveParentV2, RuntimeService, RuntimeServiceError, RuntimeStatusV1,
 };
@@ -1430,10 +1433,19 @@ fn run_step(context: RunStepContext<'_>) -> Result<Option<(RunTerminalStateV1, S
         }
     };
     let permit_monotonic_start = clock.monotonic_now();
+    // The monotonic admission window mirrors the durable binding's validity
+    // (`expires_at - not_before`), exactly as the lifecycle permit does. Using
+    // the effect's wall budget here made runner bookkeeping between issue and
+    // consume (receipt/artifact fsyncs) spend a short effect budget, so a
+    // healthy step was denied under I/O load. The effect itself is still
+    // bounded by `max_wall_time_ms`, counted from consumption by the
+    // dispatch token, and by the parent monotonic deadline.
+    let permit_validity_ms: u64 = (binding.expires_at - binding.not_before)
+        .num_milliseconds()
+        .try_into()
+        .map_err(|_| PolicyError::BudgetOverrun("invalid permit validity".into()))?;
     let permit_monotonic_deadline = permit_monotonic_start
-        .checked_add(std::time::Duration::from_millis(
-            binding.budget.max_wall_time_ms,
-        ))
+        .checked_add(std::time::Duration::from_millis(permit_validity_ms))
         .ok_or_else(|| PolicyError::BudgetOverrun("permit monotonic deadline overflow".into()))?;
     let lineage = build_lineage(&permit.permit_id, &allowlist.policy_version);
     let issued_evidence = put_string(
@@ -2465,6 +2477,7 @@ mod pinned_root_tests {
             authorization: None,
             setup_proof_digest: None,
             setup_proof_verified: false,
+            resource_scope: None,
             reason_code: Some(reason_code),
         }
     }

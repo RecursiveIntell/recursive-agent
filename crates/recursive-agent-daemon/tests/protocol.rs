@@ -86,3 +86,52 @@ fn request_id_registry_has_a_hard_connection_budget() -> Result<(), Box<dyn std:
     );
     Ok(())
 }
+
+#[test]
+fn forge_ipc_command_is_closed_and_roundtrips_as_its_own_variant(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let payload = serde_json::json!({
+        "schema": "recursive-agent.ipc/request/v1",
+        "protocol_version": 1,
+        "request_id": "forge-issue-1",
+        "request": {
+            "kind": "forge_approval_issue",
+            "witness": {
+                "request": {
+                    "schema": "recursive-agent.forge-approval-request/v1",
+                    "request_id": "forge-request-1",
+                    "mission_id": "mission-1",
+                    "task_id": "task-1",
+                    "source_snapshot_digest": digest,
+                    "policy_version": "policy-v1",
+                    "policy_digest": digest,
+                    "case_id": "case-1",
+                    "plan_id": "plan-1",
+                    "target_id": "target-1",
+                    "scope": "scope-1",
+                    "method": "paired_patch",
+                    "promotion_class": "p2",
+                    "candidate_digest": digest,
+                    "input_digest": digest,
+                    "artifact_digests": [digest],
+                    "intent_digest": digest,
+                    "budget": {"max_wall_time_ms": 1000, "max_output_bytes": 1024, "max_artifact_bytes": 1024},
+                    "issued_at": "2026-11-28T12:00:00Z",
+                    "not_before": "2026-11-28T12:00:00Z",
+                    "expires_at": "2026-11-28T12:01:00Z"
+                },
+                "key_id": "forge-key-v1",
+                "signature": [1, 2, 3]
+            }
+        }
+    });
+    let encoded = serde_json::to_vec(&payload)?;
+    let decoded = decode_request_frame(&frame(&encoded)?)
+        .map_err(|error| format!("Forge request refused by current reader: {error:?}"))?;
+    assert!(matches!(
+        decoded.request,
+        recursive_agent_daemon::IpcRequestV1::ForgeApprovalIssue { .. }
+    ));
+    Ok(())
+}
