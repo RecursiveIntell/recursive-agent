@@ -697,6 +697,48 @@ mod tests {
         Ok(())
     }
 
+    /// Only a setup failure that is provably pre-launch (limits not verified
+    /// AND scope proven empty AND the unverified reason) maps to "refused
+    /// before launch"; every other combination stays ambiguous.
+    #[test]
+    fn only_unverified_empty_scope_setup_failure_counts_as_refused_before_launch() -> TestResult {
+        use recursive_agent_sandbox::{SandboxError, SandboxFailureReason};
+        let (outcome, _scratch, _fixture) = run_forge_script("exit 0")?;
+        let base = outcome.sandbox.ok_or("no sandbox result")?.enforcement;
+        let case = |reason: SandboxFailureReason, verified: bool, empty: bool| {
+            let mut record = base.clone();
+            record.reason_code = Some(reason);
+            if let Some(scope) = record.resource_scope.as_mut() {
+                scope.limits_verified = verified;
+                scope.emptiness_proven = empty;
+            }
+            refused_before_launch(&SandboxError::SetupFailed {
+                enforcement: Box::new(record),
+            })
+        };
+        use SandboxFailureReason::{LauncherSetupFailed, ResourceScopeUnverified};
+        assert!(case(ResourceScopeUnverified, false, true));
+        assert!(
+            !case(ResourceScopeUnverified, true, true),
+            "verified limits"
+        );
+        assert!(
+            !case(ResourceScopeUnverified, false, false),
+            "scope not proven empty"
+        );
+        assert!(
+            !case(LauncherSetupFailed, false, true),
+            "other setup failure"
+        );
+        let mut no_scope = base.clone();
+        no_scope.reason_code = Some(ResourceScopeUnverified);
+        no_scope.resource_scope = None;
+        assert!(!refused_before_launch(&SandboxError::SetupFailed {
+            enforcement: Box::new(no_scope),
+        }));
+        Ok(())
+    }
+
     /// R05 claim 2: limits that differ from the expected values refuse inside
     /// the scope before bwrap runs. The payload marker stays absent, the scope
     /// is proven empty, and the outcome is a failure, never success.
