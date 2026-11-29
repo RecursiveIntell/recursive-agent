@@ -576,6 +576,53 @@ mod tests {
         Ok(())
     }
 
+    /// E-2 witness through the real bwrap launch: a Forge launch gets a
+    /// working `/proc/self/exe`, sees only its own PID namespace, cannot see
+    /// the host test process, and cannot write `/proc/sys`.
+    #[test]
+    fn forge_launch_gets_private_procfs_only() -> TestResult {
+        let mut fixture = Fixture::new()?;
+        let host_pid = std::process::id();
+        fixture.enrollment.executor_args = vec![
+            "-c".into(),
+            format!(
+                "exe=$(readlink /proc/self/exe) || exe=none\n\
+                 n=0; for d in /proc/[0-9]*; do [ -e \"$d\" ] && n=$((n+1)); done\n\
+                 if {{ echo x > /proc/sys/kernel/hostname; }} 2>/dev/null; then w=writable; else w=denied; fi\n\
+                 if [ -e /proc/{host_pid} ]; then h=visible; else h=hidden; fi\n\
+                 printf 'exe=%s\\npids=%s\\nsys=%s\\nhost=%s\\n' \"$exe\" \"$n\" \"$w\" \"$h\" > \"$2/procfs-probe\""
+            ),
+            "forge-executor".into(),
+        ];
+        let service = fixture.service()?;
+        let request = fixture.request()?;
+        let permit = service.issue_forge_approval(&fixture.witness(&request)?)?;
+        let outcome = service.execute_forge(&permit.permit_id, &request)?;
+        let sandbox = outcome.sandbox.as_ref().ok_or("no sandbox result")?;
+        assert_eq!(
+            outcome.outcome.reported.state,
+            ReportedEffectStateV1::Succeeded,
+            "stderr={}",
+            sandbox.stderr
+        );
+        let argv = &sandbox.enforcement.launcher_argv;
+        assert!(argv.windows(2).any(|w| w[0] == "--proc" && w[1] == "/proc"));
+        assert!(!argv.windows(2).any(|w| w[0] == "--dir" && w[1] == "/proc"));
+        let probe = std::fs::read_to_string(
+            Path::new(&fixture.enrollment.effect.scratch_root).join("procfs-probe"),
+        )?;
+        assert!(probe.contains("exe=/usr/bin/readlink"), "{probe}");
+        assert!(probe.contains("sys=denied"), "{probe}");
+        assert!(probe.contains("host=hidden"), "{probe}");
+        let pids: usize = probe
+            .lines()
+            .find_map(|line| line.strip_prefix("pids="))
+            .ok_or("missing pids")?
+            .parse()?;
+        assert!((1..=6).contains(&pids), "{probe}");
+        Ok(())
+    }
+
     #[test]
     fn forge_requires_enrollment_and_refuses_wrong_key() -> TestResult {
         let fixture = Fixture::new()?;

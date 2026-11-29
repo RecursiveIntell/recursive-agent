@@ -463,6 +463,38 @@ fn network_socket_creation_receives_eperm_under_enforcement() -> TestResult {
     Ok(())
 }
 
+/// E-2 negative witness: an ordinary (parent-authority) native dispatch
+/// still gets an empty `/proc` and no `/proc/self/exe`.
+#[test]
+fn parent_dispatch_keeps_empty_proc() -> TestResult {
+    let spec = SandboxSpec {
+        command: canonical_system_python()?,
+        args: vec![
+            "-c".into(),
+            "import os,sys\nprint(sorted(os.listdir('/proc')))\nsys.exit(0 if not os.path.exists('/proc/self/exe') else 3)".into(),
+        ],
+        allowed_read_paths: vec![],
+        allowed_write_paths: vec![],
+        allow_network: false,
+        timeout_ms: 2_000,
+        max_output_bytes: 1_024,
+    };
+    let result = execute(&spec)?;
+    assert_eq!(result.enforcement.outcome, EnforcementOutcome::Enforced);
+    assert_eq!(
+        result.exit_code,
+        Some(0),
+        "stdout={} stderr={}",
+        result.stdout,
+        result.stderr
+    );
+    assert_eq!(result.stdout.trim(), "[]");
+    let argv = &result.enforcement.launcher_argv;
+    assert!(argv.windows(2).any(|w| w[0] == "--dir" && w[1] == "/proc"));
+    assert!(!argv.iter().any(|arg| arg == "--proc"));
+    Ok(())
+}
+
 /// B-narrow (R03 C3) negative witness, under real enforcement: every
 /// non-AF_UNIX `socketpair`, `socket()` of every family, and the
 /// address-carrying forms on an AF_UNIX pair answer EPERM.
