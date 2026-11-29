@@ -100,6 +100,48 @@ pub(crate) fn validate_staged_inputs(
     enrollment: &ForgeEnrollmentEffectV1,
     request: &ForgeApprovalRequestV1,
 ) -> Result<(), ForgeStagingError> {
+    let manifest = staged_manifest(enrollment)?;
+    let manifest_digest = content_digest(&manifest)
+        .map_err(|error| ForgeStagingError::Canonicalization(error.to_string()))?;
+    if manifest_digest != request.input_digest {
+        return Err(ForgeStagingError::InputDigestMismatch);
+    }
+    let file_digests = manifest
+        .files
+        .iter()
+        .map(|file| file.content_digest.clone())
+        .collect::<Vec<_>>();
+    if file_digests != request.artifact_digests {
+        return Err(ForgeStagingError::ArtifactDigestMismatch);
+    }
+    if !file_digests.contains(&request.candidate_digest) {
+        return Err(ForgeStagingError::CandidateDigestMissing);
+    }
+    Ok(())
+}
+
+/// Test-only projection of the canonical staged manifest digests, computed by
+/// the same traversal the runtime enforces (never a parallel implementation).
+#[cfg(test)]
+pub(crate) fn staged_digests_for_test(
+    enrollment: &ForgeEnrollmentEffectV1,
+) -> Result<(ContentDigest, Vec<ContentDigest>), ForgeStagingError> {
+    let manifest = staged_manifest(enrollment)?;
+    let digest = content_digest(&manifest)
+        .map_err(|error| ForgeStagingError::Canonicalization(error.to_string()))?;
+    Ok((
+        digest,
+        manifest
+            .files
+            .into_iter()
+            .map(|f| f.content_digest)
+            .collect(),
+    ))
+}
+
+fn staged_manifest(
+    enrollment: &ForgeEnrollmentEffectV1,
+) -> Result<StagedManifestV1, ForgeStagingError> {
     validate_enrollment_roots(enrollment)?;
     let scratch = open_enrolled_directory(&enrollment.scratch_root)?;
     let scratch_entries =
@@ -136,27 +178,10 @@ pub(crate) fn validate_staged_inputs(
         ));
     }
 
-    let manifest = StagedManifestV1 {
+    Ok(StagedManifestV1 {
         schema: STAGED_MANIFEST_SCHEMA_V1,
         files,
-    };
-    let manifest_digest = content_digest(&manifest)
-        .map_err(|error| ForgeStagingError::Canonicalization(error.to_string()))?;
-    if manifest_digest != request.input_digest {
-        return Err(ForgeStagingError::InputDigestMismatch);
-    }
-    let file_digests = manifest
-        .files
-        .iter()
-        .map(|file| file.content_digest.clone())
-        .collect::<Vec<_>>();
-    if file_digests != request.artifact_digests {
-        return Err(ForgeStagingError::ArtifactDigestMismatch);
-    }
-    if !file_digests.contains(&request.candidate_digest) {
-        return Err(ForgeStagingError::CandidateDigestMissing);
-    }
-    Ok(())
+    })
 }
 
 fn open_enrolled_directory(path: &str) -> Result<File, ForgeStagingError> {
@@ -352,7 +377,7 @@ mod tests {
             method: ForgeApprovalMethodV1::PairedPatch,
             promotion_class: "development".into(),
             candidate_digest: manifest.files[0].content_digest.clone(),
-            input_digest: content_digest(manifest).expect("canonical manifest"),
+            input_digest: content_digest(manifest)?,
             artifact_digests: manifest
                 .files
                 .iter()

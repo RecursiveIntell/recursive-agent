@@ -1871,10 +1871,11 @@ mod tests {
     };
     use std::os::unix::fs::PermissionsExt;
 
+    type ForgeDispatchFixture = (DispatchToken, ToolCallSpecV1, Vec<String>, Vec<String>);
+
     fn forge_dispatch_fixture(
         root: &Path,
-    ) -> Result<(DispatchToken, ToolCallSpecV1, Vec<String>, Vec<String>), Box<dyn std::error::Error>>
-    {
+    ) -> Result<ForgeDispatchFixture, Box<dyn std::error::Error>> {
         use recursive_agent_policy::DurablePermitStore;
 
         for name in ["toolchain", "stage", "scratch", "permits"] {
@@ -1939,10 +1940,9 @@ mod tests {
             .ok_or("pinned bash omitted executable authority")?;
         let permit = store.issue_forge(&enrolled, vec![executable_authority], now)?;
         let preflight =
-            store.consume_with_preflight(&permit.permit_id, &permit.binding, || Utc::now())?;
+            store.consume_with_preflight(&permit.permit_id, &permit.binding, Utc::now)?;
         let claim =
-            store
-                .claim_forge_launch(&permit.permit_id, &preflight.receipt_digest, || Utc::now())?;
+            store.claim_forge_launch(&permit.permit_id, &preflight.receipt_digest, Utc::now)?;
         let dispatch_store =
             DurablePermitStore::from_dir_fd(&std::fs::File::open(root.join("permits"))?)?;
         let token = DispatchToken::from_forge_claim(preflight.evidence, dispatch_store, claim)?;

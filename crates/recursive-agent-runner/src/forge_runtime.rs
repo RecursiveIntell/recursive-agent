@@ -1,0 +1,883 @@
+//! Native Forge issue / readback / execute (R03 phase B2).
+//!
+//! A Forge-enrolled `RuntimeService` is a dedicated root: every other effect
+//! entrypoint refuses while an enrollment is present, and Forge refuses while
+//! any other authority is configured. The witness never owns filesystem roots;
+//! they come only from the operator enrollment.
+//!
+//! Execute critical path (one attempt, never retried or reissued):
+//!   1. recompute the closed call from the request and prove it is exactly
+//!      the request bound by the stored permit (action + args digests);
+//!   2. re-hash staged inputs against the request (consume nothing on drift);
+//!   3. pin launcher/trampoline/executor and require byte-identical authority;
+//!   4. consume with preflight under the permit-store lock;
+//!   5. durably claim the sole launch;
+//!   6. re-hash staged inputs again (drift now burns the permit, zero launch);
+//!   7. launch once inside bwrap via `sandbox_engine::execute_forge`;
+//!   8. record the bounded reported outcome against the preflight receipt.
+//!
+//! A crash after step 4 leaves the permit consumed with no outcome; readback
+//! reports that as `TerminalUnknown` and never grants a retry.
+
+use recursive_agent_contracts::{content_digest, CurrentPermitId, ToolCallSpecV1};
+use recursive_agent_policy::{
+    is_forge_execute_binding, DurablePermitStore, ExecutionPermitV1, ExternalPermitReadbackV1,
+    ForgeApprovalRequestV1, ForgeApprovalVerifierV1, ForgeApprovalWitnessV1,
+    ForgeEnrollmentEffectV1, PermitBindingV1, PermitOutcomeReceiptV1, PermitStateV1,
+    ReportedEffectOutcomeV1, ReportedEffectStateV1, FORGE_APPROVAL_POLICY_VERSION_V1,
+    FORGE_EXECUTE_TOOL,
+};
+use recursive_agent_sandbox::{EnforcementOutcome, SandboxResult, SandboxSpec};
+use serde::Serialize;
+use std::path::Path;
+
+use super::{RuntimeService, RuntimeServiceError};
+use crate::{forge_staging, sandbox_engine};
+
+const MAX_EXECUTOR_ARGS: usize = 32;
+const MAX_EXECUTOR_ARG_BYTES: usize = 4096;
+
+/// Operator-owned startup enrollment for the dedicated Forge root.
+#[derive(Clone)]
+pub struct ForgeEnrollmentV1 {
+    /// Daemon-held verifier for the independent Forge key domain.
+    pub verifier: ForgeApprovalVerifierV1,
+    /// Closed filesystem effect: toolchain + staged input (ro), scratch (rw).
+    pub effect: ForgeEnrollmentEffectV1,
+    /// Absolute path of the trusted executor (root-owned or read-only fs).
+    pub executor_path: String,
+    /// Fixed executor arguments. The runtime appends exactly the staged-input
+    /// root and the scratch root; nothing from the witness reaches argv.
+    pub executor_args: Vec<String>,
+}
+
+impl ForgeEnrollmentV1 {
+    fn validate(&self, permit_root: &Path) -> Result<(), RuntimeServiceError> {
+        self.effect.validate()?;
+        forge_staging::validate_enrollment_roots(&self.effect).map_err(staging)?;
+        let executor = Path::new(&self.executor_path);
+        if !executor.is_absolute()
+            || self.executor_args.len() > MAX_EXECUTOR_ARGS
+            || self
+                .executor_args
+                .iter()
+                .any(|arg| arg.len() > MAX_EXECUTOR_ARG_BYTES || arg.contains('\0'))
+        {
+            return Err(RuntimeServiceError::ForgeEnrollmentInvalid);
+        }
+        let permit_root = std::fs::canonicalize(permit_root)?;
+        for root in [
+            &self.effect.toolchain_root,
+            &self.effect.staged_input_root,
+            &self.effect.scratch_root,
+        ] {
+            let root = Path::new(root);
+            // The executor must not live where a candidate can write, and the
+            // permit store must not be reachable from any sandboxed root.
+            if (root != Path::new(&self.effect.toolchain_root) && executor.starts_with(root))
+                || permit_root.starts_with(root)
+                || root.starts_with(&permit_root)
+            {
+                return Err(RuntimeServiceError::ForgeEnrollmentInvalid);
+            }
+        }
+        Ok(())
+    }
+
+    fn sandbox_spec(&self, request: &ForgeApprovalRequestV1) -> SandboxSpec {
+        let mut read_roots = vec![
+            self.effect.toolchain_root.clone(),
+            self.effect.staged_input_root.clone(),
+        ];
+        read_roots.sort();
+        let mut args = self.executor_args.clone();
+        args.push(self.effect.staged_input_root.clone());
+        args.push(self.effect.scratch_root.clone());
+        SandboxSpec {
+            command: self.executor_path.clone(),
+            args,
+            allowed_read_paths: read_roots,
+            allowed_write_paths: vec![self.effect.scratch_root.clone()],
+            allow_network: false,
+            timeout_ms: request.budget.max_wall_time_ms,
+            max_output_bytes: request.budget.max_output_bytes,
+        }
+    }
+}
+
+/// Read-only Forge execution state derived from the durable permit record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeExecutionStatusV1 {
+    Issued,
+    /// Consumed with no recorded outcome. Never grants retry or relaunch.
+    TerminalUnknown,
+    Settled,
+    Revoked,
+}
+
+/// Readback of one Forge permit. Never grants dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ForgeApprovalReadbackV1 {
+    pub status: ForgeExecutionStatusV1,
+    pub permit: ExternalPermitReadbackV1,
+}
+
+/// Bounded result of the single Forge launch attempt.
+#[derive(Debug, Clone, Serialize)]
+pub struct ForgeExecutionOutcomeV1 {
+    pub permit_id: CurrentPermitId,
+    pub outcome: PermitOutcomeReceiptV1,
+    /// Present only when the sandbox returned a result.
+    pub sandbox: Option<SandboxResult>,
+}
+
+/// Deterministic interleaving points for tests. Production uses the no-op.
+pub(crate) trait ForgeExecutionHook {
+    fn after_staged_validation(&self) {}
+    fn after_launch_claim(&self) {}
+}
+
+struct NoopForgeHook;
+impl ForgeExecutionHook for NoopForgeHook {}
+
+fn staging(error: forge_staging::ForgeStagingError) -> RuntimeServiceError {
+    RuntimeServiceError::ForgeStagedInputRejected(error.to_string())
+}
+
+fn sandbox_error(error: recursive_agent_sandbox::SandboxError) -> RuntimeServiceError {
+    RuntimeServiceError::ForgeSandbox(error.to_string())
+}
+
+/// Prove `request` is exactly the request bound by `binding`. The args digest
+/// covers the complete request, so equality is byte-for-byte identity.
+fn require_request_binding(
+    binding: &PermitBindingV1,
+    request: &ForgeApprovalRequestV1,
+) -> Result<ToolCallSpecV1, RuntimeServiceError> {
+    let call = request.execute_call()?;
+    if binding.tool != FORGE_EXECUTE_TOOL
+        || binding.policy_version != FORGE_APPROVAL_POLICY_VERSION_V1
+        || !is_forge_execute_binding(binding)
+        || binding.parent_permit_id.is_some()
+        || binding.parent_operation_id.is_some()
+        || binding.effect.scope_name != format!("forge-approval:{}", request.request_id)
+        || binding.action_digest != content_digest(&call)?
+        || binding.args_digest != content_digest(&call.args)?
+        || binding.budget != request.budget
+    {
+        return Err(RuntimeServiceError::ForgeRequestMismatch);
+    }
+    Ok(call)
+}
+
+fn reported_from_result(result: &SandboxResult) -> ReportedEffectOutcomeV1 {
+    let succeeded = result.enforcement.outcome == EnforcementOutcome::Enforced
+        && !result.timed_out
+        && !result.authority_terminated
+        && result.exit_code == Some(0)
+        && !result.stdout_truncated
+        && !result.stderr_truncated;
+    let error_type = if succeeded {
+        None
+    } else if result.timed_out {
+        Some("timed_out".to_owned())
+    } else if result.authority_terminated {
+        Some("authority_terminated".to_owned())
+    } else if result.enforcement.outcome != EnforcementOutcome::Enforced {
+        Some("enforcement_not_confirmed".to_owned())
+    } else if result.stdout_truncated || result.stderr_truncated {
+        Some("output_truncated".to_owned())
+    } else {
+        Some("executor_nonzero_exit".to_owned())
+    };
+    ReportedEffectOutcomeV1 {
+        state: if succeeded {
+            ReportedEffectStateV1::Succeeded
+        } else {
+            ReportedEffectStateV1::Failed
+        },
+        duration_ms: result.wall_time_ms,
+        error_type,
+    }
+}
+
+impl RuntimeService {
+    /// Install the dedicated Forge enrollment. Refuses if any other effect
+    /// authority is configured; once installed, all other effect entrypoints
+    /// refuse (`require_open_execution` / `require_closed_command`).
+    pub fn with_forge_enrollment(
+        mut self,
+        enrollment: ForgeEnrollmentV1,
+    ) -> Result<Self, RuntimeServiceError> {
+        if self.forge.is_some() || self.has_non_forge_authority() {
+            return Err(RuntimeServiceError::ForgeEnrollmentConflict);
+        }
+        enrollment.validate(self.dependencies.output_root())?;
+        self.forge = Some(enrollment);
+        Ok(self)
+    }
+
+    fn has_non_forge_authority(&self) -> bool {
+        self.closed_commands.is_some()
+            || self.operator_approval_verifier.is_some()
+            || self.production_approval_verifier.is_some()
+            || self.context_authority.is_some()
+    }
+
+    fn require_forge(&self) -> Result<&ForgeEnrollmentV1, RuntimeServiceError> {
+        let enrollment = self
+            .forge
+            .as_ref()
+            .ok_or(RuntimeServiceError::ForgeDisabled)?;
+        // Builders for other authorities are infallible; re-check exclusivity
+        // at every Forge use so a later builder cannot widen this root.
+        if self.has_non_forge_authority() {
+            return Err(RuntimeServiceError::ForgeEnrollmentConflict);
+        }
+        Ok(enrollment)
+    }
+
+    fn forge_store(&self) -> Result<DurablePermitStore, RuntimeServiceError> {
+        let root = std::fs::File::open(self.dependencies.output_root())?;
+        Ok(DurablePermitStore::from_dir_fd(&root)?)
+    }
+
+    /// Verify a Forge witness, bind the enrolled effect, pin executable
+    /// authority, and issue the sole root permit. Immediate readback must
+    /// return `Issued` with the same identity.
+    pub fn issue_forge_approval(
+        &self,
+        witness: &ForgeApprovalWitnessV1,
+    ) -> Result<ExecutionPermitV1, RuntimeServiceError> {
+        let enrollment = self.require_forge()?;
+        let now = self.dependencies.clock().now();
+        let verified = enrollment.verifier.verify_and_build_binding(witness, now)?;
+        let enrolled = enrollment
+            .verifier
+            .bind_enrolled_effect(&verified, &enrollment.effect)?;
+        forge_staging::validate_staged_inputs(&enrollment.effect, &witness.request)
+            .map_err(staging)?;
+        let spec = enrollment.sandbox_spec(&witness.request);
+        let prepared = sandbox_engine::prepare_authority(&spec).map_err(sandbox_error)?;
+        let store = self.forge_store()?;
+        let permit = store.issue_forge(&enrolled, prepared.executable_authority(), now)?;
+        let record = store.state(&permit.permit_id)?;
+        if record.permit != permit || record.state != PermitStateV1::Issued {
+            return Err(RuntimeServiceError::ForgeReadbackMismatch);
+        }
+        Ok(permit)
+    }
+
+    /// Read-only Forge permit state. Never grants dispatch or retry.
+    pub fn read_forge_approval(
+        &self,
+        permit_id: &CurrentPermitId,
+        request: &ForgeApprovalRequestV1,
+    ) -> Result<ForgeApprovalReadbackV1, RuntimeServiceError> {
+        let store = self.forge_store()?;
+        let record = store.state(permit_id)?;
+        require_request_binding(&record.permit.binding, request)?;
+        let permit = store.read_external_permit(permit_id, &record.permit.binding, None)?;
+        let status = match (&permit.state, &permit.outcome) {
+            (PermitStateV1::Issued, _) => ForgeExecutionStatusV1::Issued,
+            (PermitStateV1::Consumed { .. }, None) => ForgeExecutionStatusV1::TerminalUnknown,
+            (PermitStateV1::Consumed { .. }, Some(_)) => ForgeExecutionStatusV1::Settled,
+            (PermitStateV1::Revoked { .. }, _) => ForgeExecutionStatusV1::Revoked,
+        };
+        Ok(ForgeApprovalReadbackV1 { status, permit })
+    }
+
+    /// Execute one issued Forge permit exactly once.
+    pub fn execute_forge(
+        &self,
+        permit_id: &CurrentPermitId,
+        request: &ForgeApprovalRequestV1,
+    ) -> Result<ForgeExecutionOutcomeV1, RuntimeServiceError> {
+        self.execute_forge_with_hook(permit_id, request, &NoopForgeHook)
+    }
+
+    pub(crate) fn execute_forge_with_hook(
+        &self,
+        permit_id: &CurrentPermitId,
+        request: &ForgeApprovalRequestV1,
+        hook: &dyn ForgeExecutionHook,
+    ) -> Result<ForgeExecutionOutcomeV1, RuntimeServiceError> {
+        let enrollment = self.require_forge()?;
+        let store = self.forge_store()?;
+        let clock = || self.dependencies.clock().now();
+
+        // 1. exact request identity against the stored permit.
+        let record = store.state(permit_id)?;
+        let binding = record.permit.binding.clone();
+        let call = require_request_binding(&binding, request)?;
+        // 2. staged bytes before any consumption.
+        forge_staging::validate_staged_inputs(&enrollment.effect, request).map_err(staging)?;
+        hook.after_staged_validation();
+        // 3. pin executables; identical bytes or nothing is consumed.
+        let spec = enrollment.sandbox_spec(request);
+        let prepared = sandbox_engine::prepare_authority(&spec).map_err(sandbox_error)?;
+        if prepared.executable_authority() != record.permit.executable_authority {
+            return Err(RuntimeServiceError::ForgeSandbox(
+                "prepared executable bytes differ from issued authority".into(),
+            ));
+        }
+        // 4. consume (single winner under the store lock).
+        let preflight = store.consume_with_preflight(permit_id, &binding, clock)?;
+        // 5. durable one-shot launch claim.
+        let claim = store.claim_forge_launch(permit_id, &preflight.receipt_digest, clock)?;
+        hook.after_launch_claim();
+
+        let settle = |reported: ReportedEffectOutcomeV1| {
+            store.record_reported_outcome(
+                permit_id,
+                &preflight.receipt_digest,
+                reported,
+                self.dependencies.clock().now(),
+            )
+        };
+
+        // 6. post-claim staged recheck: drift burns the permit, zero launch.
+        if let Err(error) = forge_staging::validate_staged_inputs(&enrollment.effect, request) {
+            let outcome = settle(ReportedEffectOutcomeV1 {
+                state: ReportedEffectStateV1::Failed,
+                duration_ms: 0,
+                error_type: Some("staged_input_changed_before_launch".into()),
+            })?;
+            return Err(RuntimeServiceError::ForgeStagedInputChanged {
+                detail: error.to_string(),
+                outcome: Box::new(outcome),
+            });
+        }
+
+        // 7. single launch.
+        let token = sandbox_engine::DispatchToken::from_forge_claim(
+            preflight.evidence.clone(),
+            store.clone(),
+            claim,
+        )
+        .map_err(sandbox_error)?;
+        let launched = sandbox_engine::execute_forge(&spec, &call, token, prepared);
+
+        // 8. bounded reported outcome; a sandbox error is ambiguous because the
+        // child may have started.
+        let (reported, sandbox) = match launched {
+            Ok(result) => (reported_from_result(&result), Some(result)),
+            Err(error) => (
+                ReportedEffectOutcomeV1 {
+                    state: ReportedEffectStateV1::OutcomeAmbiguous,
+                    duration_ms: 0,
+                    error_type: Some(format!("sandbox_error:{}", sandbox_error_kind(&error))),
+                },
+                None,
+            ),
+        };
+        let outcome = settle(reported)?;
+        Ok(ForgeExecutionOutcomeV1 {
+            permit_id: permit_id.clone(),
+            outcome,
+            sandbox,
+        })
+    }
+}
+
+fn sandbox_error_kind(error: &recursive_agent_sandbox::SandboxError) -> &'static str {
+    use recursive_agent_sandbox::SandboxError;
+    match error {
+        SandboxError::AuthorizationDenied(_) => "authorization_denied",
+        SandboxError::NetworkForbidden => "network_forbidden",
+        _ => "other",
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::{
+        Clock, RuntimeDependencies, RuntimeLedgerDependencyV1, RuntimePolicyDependencyV1,
+        RuntimeProviderDependencyV1, RuntimeSandboxDependencyV1, RuntimeStoreDependencyV1,
+    };
+    use chrono::{DateTime, Duration as ChronoDuration, Utc};
+    use ed25519_dalek::Signer;
+    use llm_tool_runtime::{ToolRegistry, ToolRuntime};
+    use recursive_agent_contracts::ContentDigest;
+    use recursive_agent_policy::{
+        forge_approval_signing_bytes, ForgeApprovalMethodV1, PermitBudgetV1,
+        FORGE_APPROVAL_REQUEST_SCHEMA_V1,
+    };
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const KEY_ID: &str = "forge-runtime-test-key";
+    const MARKER: &str = "launch-marker";
+
+    /// Wall clock plus a test-controlled offset (seconds).
+    struct OffsetClock(AtomicI64);
+    impl Clock for OffsetClock {
+        fn now(&self) -> DateTime<Utc> {
+            Utc::now() + ChronoDuration::seconds(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        permits: std::path::PathBuf,
+        enrollment: ForgeEnrollmentV1,
+        clock: Arc<OffsetClock>,
+        signing_key: ed25519_dalek::SigningKey,
+    }
+
+    impl Fixture {
+        fn new() -> Result<Self, Box<dyn std::error::Error>> {
+            let dir = tempfile::tempdir()?;
+            let root = std::fs::canonicalize(dir.path())?;
+            for name in ["permits", "toolchain", "stage", "scratch"] {
+                std::fs::create_dir(root.join(name))?;
+            }
+            std::fs::write(root.join("stage/candidate.patch"), b"candidate bytes")?;
+            let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11_u8; 32]);
+            let verifier = ForgeApprovalVerifierV1::from_public_key_bytes(
+                KEY_ID.into(),
+                signing_key.verifying_key().to_bytes(),
+            )?;
+            let path = |name: &str| root.join(name).display().to_string();
+            let enrollment = ForgeEnrollmentV1 {
+                verifier,
+                effect: ForgeEnrollmentEffectV1 {
+                    toolchain_root: path("toolchain"),
+                    staged_input_root: path("stage"),
+                    scratch_root: path("scratch"),
+                },
+                executor_path: "/usr/bin/bash".into(),
+                executor_args: vec![
+                    "-c".into(),
+                    format!("printf x >> \"$2/{MARKER}\""),
+                    "forge-executor".into(),
+                ],
+            };
+            Ok(Self {
+                permits: root.join("permits"),
+                _dir: dir,
+                enrollment,
+                clock: Arc::new(OffsetClock(AtomicI64::new(0))),
+                signing_key,
+            })
+        }
+
+        fn service(&self) -> Result<RuntimeService, Box<dyn std::error::Error>> {
+            let dependencies = RuntimeDependencies::builder()
+                .policy(RuntimePolicyDependencyV1::Native)
+                .sandbox(RuntimeSandboxDependencyV1::Native)
+                .tool_runtime(Arc::new(ToolRuntime::new(ToolRegistry::new())))
+                .provider(RuntimeProviderDependencyV1::Disabled)
+                .ledger(RuntimeLedgerDependencyV1::Native)
+                .clock(self.clock.clone())
+                .store(RuntimeStoreDependencyV1::Native)
+                .output_root(&self.permits)
+                .build()?;
+            Ok(RuntimeService::new(dependencies).with_forge_enrollment(self.enrollment.clone())?)
+        }
+
+        fn request(&self) -> Result<ForgeApprovalRequestV1, Box<dyn std::error::Error>> {
+            let (input_digest, artifact_digests) =
+                forge_staging::staged_digests_for_test(&self.enrollment.effect)?;
+            let now = self.clock.now();
+            let digest = |value: &str| ContentDigest::compute(value.as_bytes());
+            Ok(ForgeApprovalRequestV1 {
+                schema: FORGE_APPROVAL_REQUEST_SCHEMA_V1.into(),
+                request_id: "forge-runtime-request".into(),
+                mission_id: "forge-runtime-mission".into(),
+                task_id: "forge-runtime-task".into(),
+                source_snapshot_digest: digest("source"),
+                policy_version: "policy-test".into(),
+                policy_digest: digest("policy"),
+                case_id: "case-test".into(),
+                plan_id: "plan-test".into(),
+                target_id: "target-test".into(),
+                scope: "unit".into(),
+                method: ForgeApprovalMethodV1::PairedPatch,
+                promotion_class: "development".into(),
+                candidate_digest: artifact_digests[0].clone(),
+                input_digest,
+                artifact_digests,
+                intent_digest: digest("intent"),
+                budget: PermitBudgetV1 {
+                    max_wall_time_ms: 20_000,
+                    max_output_bytes: 4096,
+                    max_artifact_bytes: 4096,
+                },
+                issued_at: now,
+                not_before: now,
+                expires_at: now + ChronoDuration::minutes(2),
+            })
+        }
+
+        fn witness_with(
+            &self,
+            request: &ForgeApprovalRequestV1,
+            key: &ed25519_dalek::SigningKey,
+        ) -> Result<ForgeApprovalWitnessV1, Box<dyn std::error::Error>> {
+            let signature = key.sign(&forge_approval_signing_bytes(request, KEY_ID)?);
+            Ok(ForgeApprovalWitnessV1 {
+                request: request.clone(),
+                key_id: KEY_ID.into(),
+                signature: signature.to_bytes().to_vec(),
+            })
+        }
+
+        fn witness(
+            &self,
+            request: &ForgeApprovalRequestV1,
+        ) -> Result<ForgeApprovalWitnessV1, Box<dyn std::error::Error>> {
+            self.witness_with(request, &self.signing_key)
+        }
+
+        fn launches(&self) -> usize {
+            std::fs::read(Path::new(&self.enrollment.effect.scratch_root).join(MARKER))
+                .map(|bytes| bytes.len())
+                .unwrap_or(0)
+        }
+
+        fn stage_file(&self) -> std::path::PathBuf {
+            Path::new(&self.enrollment.effect.staged_input_root).join("candidate.patch")
+        }
+    }
+
+    #[test]
+    fn signed_request_issues_reads_back_and_launches_exactly_once() -> TestResult {
+        let fixture = Fixture::new()?;
+        let service = fixture.service()?;
+        let request = fixture.request()?;
+        let permit = service.issue_forge_approval(&fixture.witness(&request)?)?;
+        assert_eq!(
+            service
+                .read_forge_approval(&permit.permit_id, &request)?
+                .status,
+            ForgeExecutionStatusV1::Issued
+        );
+        let outcome = service.execute_forge(&permit.permit_id, &request)?;
+        assert_eq!(
+            outcome.outcome.reported.state,
+            ReportedEffectStateV1::Succeeded
+        );
+        assert_eq!(fixture.launches(), 1);
+        assert_eq!(
+            service
+                .read_forge_approval(&permit.permit_id, &request)?
+                .status,
+            ForgeExecutionStatusV1::Settled
+        );
+        // Duplicate execute is refused and does not relaunch.
+        assert!(service.execute_forge(&permit.permit_id, &request).is_err());
+        assert_eq!(fixture.launches(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn forge_requires_enrollment_and_refuses_wrong_key() -> TestResult {
+        let fixture = Fixture::new()?;
+        let request = fixture.request()?;
+        let plain = RuntimeService::new(
+            RuntimeDependencies::builder()
+                .policy(RuntimePolicyDependencyV1::Native)
+                .sandbox(RuntimeSandboxDependencyV1::Native)
+                .tool_runtime(Arc::new(ToolRuntime::new(ToolRegistry::new())))
+                .provider(RuntimeProviderDependencyV1::Disabled)
+                .ledger(RuntimeLedgerDependencyV1::Native)
+                .clock(fixture.clock.clone())
+                .store(RuntimeStoreDependencyV1::Native)
+                .output_root(&fixture.permits)
+                .build()?,
+        );
+        assert!(matches!(
+            plain.issue_forge_approval(&fixture.witness(&request)?),
+            Err(RuntimeServiceError::ForgeDisabled)
+        ));
+        let service = fixture.service()?;
+        let wrong = ed25519_dalek::SigningKey::from_bytes(&[12_u8; 32]);
+        assert!(service
+            .issue_forge_approval(&fixture.witness_with(&request, &wrong)?)
+            .is_err());
+        assert_eq!(fixture.launches(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn staged_drift_and_request_mismatch_consume_nothing() -> TestResult {
+        let fixture = Fixture::new()?;
+        let service = fixture.service()?;
+        let request = fixture.request()?;
+        let permit = service.issue_forge_approval(&fixture.witness(&request)?)?;
+
+        let mut changed = request.clone();
+        changed.scope = "integration".into();
+        assert!(matches!(
+            service.execute_forge(&permit.permit_id, &changed),
+            Err(RuntimeServiceError::ForgeRequestMismatch)
+        ));
+
+        std::fs::write(fixture.stage_file(), b"tampered bytes")?;
+        assert!(matches!(
+            service.execute_forge(&permit.permit_id, &request),
+            Err(RuntimeServiceError::ForgeStagedInputRejected(_))
+        ));
+        assert_eq!(fixture.launches(), 0);
+        assert_eq!(
+            service
+                .read_forge_approval(&permit.permit_id, &request)?
+                .status,
+            ForgeExecutionStatusV1::Issued
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_between_issue_and_execute_refuses_without_launch() -> TestResult {
+        let fixture = Fixture::new()?;
+        let service = fixture.service()?;
+        let request = fixture.request()?;
+        let permit = service.issue_forge_approval(&fixture.witness(&request)?)?;
+        fixture.clock.0.store(3 * 60, Ordering::SeqCst);
+        assert!(service.execute_forge(&permit.permit_id, &request).is_err());
+        assert_eq!(fixture.launches(), 0);
+        assert_eq!(
+            service
+                .read_forge_approval(&permit.permit_id, &request)?
+                .status,
+            ForgeExecutionStatusV1::Issued
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_sibling_executes_launch_exactly_once() -> TestResult {
+        let fixture = Fixture::new()?;
+        let request = fixture.request()?;
+        let permit = fixture
+            .service()?
+            .issue_forge_approval(&fixture.witness(&request)?)?;
+        let barrier = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let handles = [0, 1].map(|_| {
+                scope.spawn(|| {
+                    let service = fixture.service().map_err(|e| e.to_string())?;
+                    barrier.wait();
+                    service
+                        .execute_forge(&permit.permit_id, &request)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+            });
+            handles.map(|handle| handle.join().unwrap_or(Err("thread panicked".into())))
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(fixture.launches(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_after_issue_executes_once_and_after_consume_never_relaunches() -> TestResult {
+        let fixture = Fixture::new()?;
+        let request = fixture.request()?;
+        let permit = fixture
+            .service()?
+            .issue_forge_approval(&fixture.witness(&request)?)?;
+        // Fresh service instance over the same durable root ("restart").
+        let restarted = fixture.service()?;
+        restarted.execute_forge(&permit.permit_id, &request)?;
+        assert_eq!(fixture.launches(), 1);
+
+        // Crash after consume: consumed with no outcome, then restart.
+        let second = Fixture::new()?;
+        let request = second.request()?;
+        let permit = second
+            .service()?
+            .issue_forge_approval(&second.witness(&request)?)?;
+        let store = DurablePermitStore::from_dir_fd(&std::fs::File::open(&second.permits)?)?;
+        store.consume_with_preflight(&permit.permit_id, &permit.binding, Utc::now)?;
+        let restarted = second.service()?;
+        assert!(restarted
+            .execute_forge(&permit.permit_id, &request)
+            .is_err());
+        assert_eq!(second.launches(), 0);
+        assert_eq!(
+            restarted
+                .read_forge_approval(&permit.permit_id, &request)?
+                .status,
+            ForgeExecutionStatusV1::TerminalUnknown
+        );
+        Ok(())
+    }
+
+    struct MutateStagedAfterValidation(std::path::PathBuf);
+    impl ForgeExecutionHook for MutateStagedAfterValidation {
+        fn after_staged_validation(&self) {
+            let _ = std::fs::write(&self.0, b"swapped after validation");
+        }
+    }
+
+    #[test]
+    fn staged_swap_after_validation_burns_permit_without_launch() -> TestResult {
+        let fixture = Fixture::new()?;
+        let service = fixture.service()?;
+        let request = fixture.request()?;
+        let permit = service.issue_forge_approval(&fixture.witness(&request)?)?;
+        let hook = MutateStagedAfterValidation(fixture.stage_file());
+        assert!(matches!(
+            service.execute_forge_with_hook(&permit.permit_id, &request, &hook),
+            Err(RuntimeServiceError::ForgeStagedInputChanged { .. })
+        ));
+        assert_eq!(fixture.launches(), 0);
+        assert_eq!(
+            service
+                .read_forge_approval(&permit.permit_id, &request)?
+                .status,
+            ForgeExecutionStatusV1::Settled
+        );
+        Ok(())
+    }
+
+    struct ReenterAfterClaim<'a> {
+        service: &'a RuntimeService,
+        permit_id: &'a CurrentPermitId,
+        request: &'a ForgeApprovalRequestV1,
+        reentry_refused: std::cell::Cell<bool>,
+    }
+    impl ForgeExecutionHook for ReenterAfterClaim<'_> {
+        fn after_launch_claim(&self) {
+            self.reentry_refused.set(
+                self.service
+                    .execute_forge(self.permit_id, self.request)
+                    .is_err(),
+            );
+        }
+    }
+
+    #[test]
+    fn reentry_after_launch_claim_cannot_launch_twice() -> TestResult {
+        let fixture = Fixture::new()?;
+        let service = fixture.service()?;
+        let request = fixture.request()?;
+        let permit = service.issue_forge_approval(&fixture.witness(&request)?)?;
+        let hook = ReenterAfterClaim {
+            service: &service,
+            permit_id: &permit.permit_id,
+            request: &request,
+            reentry_refused: std::cell::Cell::new(false),
+        };
+        service.execute_forge_with_hook(&permit.permit_id, &request, &hook)?;
+        assert!(hook.reentry_refused.get());
+        assert_eq!(fixture.launches(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_request_field_is_refused_before_consumption() -> TestResult {
+        let fixture = Fixture::new()?;
+        let service = fixture.service()?;
+        let request = fixture.request()?;
+        let permit = service.issue_forge_approval(&fixture.witness(&request)?)?;
+        let mut changed = request.clone();
+        changed.intent_digest = ContentDigest::compute(b"different reviewed intent");
+        assert!(matches!(
+            service.execute_forge(&permit.permit_id, &changed),
+            Err(RuntimeServiceError::ForgeRequestMismatch)
+        ));
+        assert_eq!(fixture.launches(), 0);
+        assert_eq!(
+            service
+                .read_forge_approval(&permit.permit_id, &request)?
+                .status,
+            ForgeExecutionStatusV1::Issued
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn executor_identity_change_after_issue_refuses_before_consumption() -> TestResult {
+        let fixture = Fixture::new()?;
+        let request = fixture.request()?;
+        let permit = fixture
+            .service()?
+            .issue_forge_approval(&fixture.witness(&request)?)?;
+        // Same durable root, but the operator enrollment now names a
+        // different trusted executor. Its bytes differ from the issued
+        // authority, so execution must refuse while the permit is unspent.
+        let mut swapped = fixture.enrollment.clone();
+        swapped.executor_path = "/usr/bin/touch".into();
+        swapped.executor_args = vec!["--".into()];
+        let service = RuntimeService::new(
+            RuntimeDependencies::builder()
+                .policy(RuntimePolicyDependencyV1::Native)
+                .sandbox(RuntimeSandboxDependencyV1::Native)
+                .tool_runtime(Arc::new(ToolRuntime::new(ToolRegistry::new())))
+                .provider(RuntimeProviderDependencyV1::Disabled)
+                .ledger(RuntimeLedgerDependencyV1::Native)
+                .clock(fixture.clock.clone())
+                .store(RuntimeStoreDependencyV1::Native)
+                .output_root(&fixture.permits)
+                .build()?,
+        )
+        .with_forge_enrollment(swapped)?;
+        assert!(matches!(
+            service.execute_forge(&permit.permit_id, &request),
+            Err(RuntimeServiceError::ForgeSandbox(_))
+        ));
+        assert_eq!(fixture.launches(), 0);
+        assert_eq!(
+            service
+                .read_forge_approval(&permit.permit_id, &request)?
+                .status,
+            ForgeExecutionStatusV1::Issued,
+            "a swapped executor must refuse before the permit is consumed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn forge_root_is_exclusive_with_every_other_authority() -> TestResult {
+        let fixture = Fixture::new()?;
+        let service = fixture.service()?;
+        let request = fixture.request()?;
+        // Forge-enrolled roots refuse the open and closed-command lanes.
+        let spec = recursive_agent_contracts::RunSpecV1 {
+            name: "forge-exclusive".into(),
+            policy_version: "m0-2".into(),
+            frozen_clock: None,
+            steps: vec![recursive_agent_contracts::StepSpecV1 {
+                name: "echo".into(),
+                call: ToolCallSpecV1 {
+                    tool: "shell".into(),
+                    frozen_clock: None,
+                    args: serde_json::json!({"command":"/usr/bin/true","timeout_ms":1000}),
+                },
+            }],
+        };
+        let operation = crate::operation_from_run_spec(&spec)?;
+        assert!(matches!(
+            service.submit(&operation),
+            Err(RuntimeServiceError::ForgeEnrollmentConflict)
+        ));
+        let service = service;
+        assert!(matches!(
+            service.with_closed_commands(vec![operation]),
+            Err(RuntimeServiceError::ForgeEnrollmentConflict)
+        ));
+
+        // A later infallible builder cannot widen a Forge root.
+        let widened = fixture.service()?.with_production_approval_verifier(
+            recursive_agent_policy::ProductionApprovalVerifierV1::from_public_key_bytes(
+                "production-test-key".into(),
+                fixture.signing_key.verifying_key().to_bytes(),
+            )?,
+        );
+        assert!(matches!(
+            widened.issue_forge_approval(&fixture.witness(&request)?),
+            Err(RuntimeServiceError::ForgeEnrollmentConflict)
+        ));
+        assert_eq!(fixture.launches(), 0);
+        Ok(())
+    }
+}

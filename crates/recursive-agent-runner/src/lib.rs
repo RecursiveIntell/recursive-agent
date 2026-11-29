@@ -32,6 +32,7 @@ pub use managed_admission::{
     ManagedReservation, ManagedUsageV1, PROVIDER_LANE, SANDBOX_PROCESS_LANE, TOOL_LANE,
 };
 pub use runtime::{
+    ForgeApprovalReadbackV1, ForgeEnrollmentV1, ForgeExecutionOutcomeV1, ForgeExecutionStatusV1,
     NativeOperationExecutor, RecordedProviderOutputV3, RuntimeCancelResultV1, RuntimeHandleV1,
     RuntimeLiveParentV2, RuntimeService, RuntimeServiceError, RuntimeStatusV1,
 };
