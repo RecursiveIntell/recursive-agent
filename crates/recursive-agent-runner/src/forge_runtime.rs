@@ -805,6 +805,50 @@ mod tests {
         Ok(())
     }
 
+    /// CPUQuota is enforced, not only configured. Four busy workers for ~2 s
+    /// would consume ~4 CPU-seconds per wall second unthrottled on a host with
+    /// at least 4 cores; inside the scope the children's total CPU time per
+    /// wall second must stay at or under the fixed 200% quota (+10% slack).
+    #[test]
+    #[ignore = "burns ~4 CPU-seconds and is load-sensitive; run explicitly"]
+    fn forge_scope_throttles_cpu_to_quota() -> TestResult {
+        let program = concat!(
+            "import os,sys,time\n",
+            "t0=time.monotonic()\n",
+            "kids=[]\n",
+            "for _ in range(4):\n",
+            "    p=os.fork()\n",
+            "    if p==0:\n",
+            "        end=time.monotonic()+2.0\n",
+            "        while time.monotonic()<end: pass\n",
+            "        os._exit(0)\n",
+            "    kids.append(p)\n",
+            "for k in kids: os.waitpid(k,0)\n",
+            "wall=time.monotonic()-t0\n",
+            "t=os.times()\n",
+            "open(sys.argv[1]+'/cpu','w').write('%f %f' % (t.children_user+t.children_system, wall))\n",
+        );
+        let (outcome, scratch, _fixture) =
+            run_forge_script(&format!("/usr/bin/python3.14 -c \"{program}\" \"$2\""))?;
+        let scope = scope_of(&outcome)?;
+        assert!(scope.limits_verified, "{scope:?}");
+        assert_eq!(scope.cpu_max, "200000 100000");
+        let report = std::fs::read_to_string(scratch.join("cpu"))?;
+        let mut fields = report.split_whitespace().map(str::parse::<f64>);
+        let (Some(Ok(cpu)), Some(Ok(wall))) = (fields.next(), fields.next()) else {
+            return Err(format!("malformed cpu report: {report:?}").into());
+        };
+        let ratio = cpu / wall;
+        assert!(wall >= 1.9, "workers did not run: wall={wall}");
+        assert!(
+            ratio <= 2.2,
+            "CPU quota not enforced: ratio={ratio} cpu={cpu} wall={wall}"
+        );
+        assert!(ratio >= 1.0, "workers barely ran: ratio={ratio}");
+        assert!(scope.emptiness_proven);
+        Ok(())
+    }
+
     /// No reachable user manager: refuse before consumption, zero launch, and
     /// the permit stays issued (no silent fallback to an unscoped bwrap).
     #[test]
