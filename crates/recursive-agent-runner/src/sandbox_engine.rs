@@ -35,22 +35,28 @@ const RESOURCE_MECHANISM: &str = "systemd_user_scope_v1";
 /// request or the enrollment). Sizing evidence: a fmt+clippy+test run of a
 /// small crate peaked at 66 MiB and 30 tasks (evidence/p3/sizing.txt).
 const FORGE_MEMORY_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const FORGE_PIDS_MAX: u64 = 256;
+pub(crate) const FORGE_PIDS_MAX: u64 = 256;
 const FORGE_CPU_QUOTA_PERCENT: u64 = 200;
 const FORGE_TMP_BYTES: u64 = 512 * 1024 * 1024;
 /// Bound on proving the scope empty after the launch returns.
 const SCOPE_EMPTY_DEADLINE: Duration = Duration::from_secs(3);
 /// Runs inside the scope, before bwrap. Reports the scope's own cgroup path
-/// and limits on a private report fd, runs bwrap with the report fd and the
-/// systemd-run fd closed, then reports exit status, oom kills and peaks.
-/// Arguments: nonce, report fd, bwrap fd, systemd-run fd, bwrap argv. Every
-/// value is runner-rendered; nothing caller-supplied reaches this text.
+/// and limits on a private report fd and refuses (exit 126, bwrap never
+/// executed) unless they equal the runner's expected values exactly. Only
+/// then runs bwrap with the report fd and the systemd-run fd closed, and
+/// reports exit status, oom kills and peaks.
+/// Arguments: nonce, report fd, bwrap fd, systemd-run fd, the five expected
+/// values (cgroup path, memory.max, memory.swap.max, pids.max, cpu.max), bwrap
+/// argv. Every value is runner-rendered; nothing caller-supplied reaches this.
 const SCOPE_INIT_SCRIPT: &str = r#"set -u
-nonce=$1; rfd=$2; bfd=$3; sfd=$4; shift 4
+nonce=$1; rfd=$2; bfd=$3; sfd=$4; ecg=$5; emem=$6; eswap=$7; epids=$8; ecpu=$9; shift 9
 case "$rfd$bfd$sfd" in ''|*[!0-9]*) exit 125 ;; esac
 cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
 d=/sys/fs/cgroup$cg
-printf '%s pre|%s|%s|%s|%s|%s\n' "$nonce" "$cg" "$(cat "$d/memory.max")" "$(cat "$d/memory.swap.max")" "$(cat "$d/pids.max")" "$(cat "$d/cpu.max")" >&"$rfd" || exit 125
+mem=$(cat "$d/memory.max" 2>/dev/null); swp=$(cat "$d/memory.swap.max" 2>/dev/null)
+pids=$(cat "$d/pids.max" 2>/dev/null); cpu=$(cat "$d/cpu.max" 2>/dev/null)
+printf '%s pre|%s|%s|%s|%s|%s\n' "$nonce" "$cg" "$mem" "$swp" "$pids" "$cpu" >&"$rfd" || exit 125
+[ "$cg" = "$ecg" ] && [ "$mem" = "$emem" ] && [ "$swp" = "$eswap" ] && [ "$pids" = "$epids" ] && [ "$cpu" = "$ecpu" ] || exit 126
 eval "\"/proc/self/fd/$bfd\" \"\$@\" $rfd>&- $sfd<&-"
 rc=$?
 printf '%s post|%s|%s|%s|%s\n' "$nonce" "$rc" "$(sed -n 's/^oom_kill //p' "$d/memory.events")" "$(cat "$d/memory.peak")" "$(cat "$d/pids.peak")" >&"$rfd"
@@ -1421,6 +1427,14 @@ fn execute_linux(
             argv,
             if output.timed_out {
                 SandboxFailureReason::LauncherTimedOut
+            } else if scope_evidence
+                .as_ref()
+                .is_some_and(|evidence| !evidence.limits_verified)
+            {
+                // The in-scope reporter refuses before bwrap whenever its
+                // readback differs from the expected values the parent just
+                // compared against, so the payload never started.
+                SandboxFailureReason::ResourceScopeUnverified
             } else {
                 SandboxFailureReason::LauncherSetupFailed
             },
@@ -2030,6 +2044,21 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    static FORGE_EXPECTED_PIDS_OVERRIDE: std::cell::RefCell<Option<u64>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: make the runner expect a pids.max the scope will not carry, so
+/// the in-scope reporter must refuse before bwrap is executed.
+#[cfg(test)]
+pub(crate) fn override_forge_expected_pids_for_test(pids: Option<u64>) {
+    FORGE_EXPECTED_PIDS_OVERRIDE.with(|slot| {
+        slot.replace(pids);
+    });
+}
+
+#[cfg(test)]
 pub(crate) fn override_forge_runtime_dir_for_test(dir: Option<String>) {
     FORGE_RUNTIME_DIR_OVERRIDE.with(|slot| {
         slot.replace(dir);
@@ -2075,6 +2104,9 @@ fn forge_runtime_dir() -> Result<String, SandboxError> {
 }
 
 /// Fail closed unless a private user manager is reachable for this uid.
+/// The path is named by the parent-namespace uid, but ownership is compared in
+/// this namespace's view: `stat` reports owners translated through the same
+/// uid map, so the raw `getuid()` is the matching value here.
 fn check_user_manager(runtime_dir: &str) -> Result<(), SandboxError> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     let uid = rustix::process::getuid().as_raw();
@@ -2176,8 +2208,29 @@ impl ForgeScope {
             bwrap.file.as_raw_fd().to_string(),
             scope_launcher.file.as_raw_fd().to_string(),
         ];
+        argv.extend(self.expected_report());
         argv.extend(bwrap_argv.iter().cloned());
         argv
+    }
+
+    /// The exact readback the scope must report before bwrap may run: its own
+    /// cgroup path, then memory.max, memory.swap.max, pids.max and cpu.max.
+    /// One source for both the in-scope refusal and the parent's verification.
+    fn expected_report(&self) -> [String; 5] {
+        let policy = ForgeResourcePolicy::FIXED;
+        #[cfg(test)]
+        let pids_max = FORGE_EXPECTED_PIDS_OVERRIDE
+            .with(|slot| *slot.borrow())
+            .unwrap_or(policy.pids_max);
+        #[cfg(not(test))]
+        let pids_max = policy.pids_max;
+        [
+            self.cgroup_rel.clone(),
+            policy.memory_max_bytes.to_string(),
+            policy.memory_swap_max_bytes.to_string(),
+            pids_max.to_string(),
+            policy.cpu_max(),
+        ]
     }
 
     /// Read the report, verify the limits the scope actually carries, and prove
@@ -2192,14 +2245,9 @@ impl ForgeScope {
                 .find_map(|line| line.strip_prefix(prefix.as_str()))
                 .map(|rest| rest.split('|').map(str::to_owned).collect())
         };
-        let limits_verified = field("pre").is_some_and(|pre| {
-            pre.len() == 5
-                && pre[0] == self.cgroup_rel
-                && pre[1] == policy.memory_max_bytes.to_string()
-                && pre[2] == "0"
-                && pre[3] == policy.pids_max.to_string()
-                && pre[4] == policy.cpu_max()
-        });
+        let expected = self.expected_report();
+        let limits_verified =
+            field("pre").is_some_and(|pre| pre.len() == 5 && pre[..] == expected[..]);
         let post = field("post").filter(|post| post.len() == 4);
         let number = |index: usize| {
             post.as_ref()

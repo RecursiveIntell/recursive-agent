@@ -87,8 +87,11 @@ pub struct EnforcementRecord {
     pub resource_scope: Option<ResourceScopeEvidenceV1>,
 }
 
-/// Observed evidence for one runner-owned transient resource scope.
-/// Limits are fixed constants of the launch layout, never caller-supplied.
+/// Evidence for one runner-owned transient resource scope. The limit fields
+/// are the fixed constants of the launch layout (never caller-supplied);
+/// `limits_verified` is true only when the scope's own cgroup reported exactly
+/// these values before the payload was allowed to start. `oom_kills` and the
+/// peaks are observed after the payload exits; `None` means not observed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceScopeEvidenceV1 {

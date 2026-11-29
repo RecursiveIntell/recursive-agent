@@ -182,12 +182,22 @@ fn reported_from_result(result: &SandboxResult) -> ReportedEffectOutcomeV1 {
                 error_type: Some("resource_scope_not_proven_empty".into()),
             };
         }
-        if scope.oom_kills.unwrap_or(0) > 0 {
-            return ReportedEffectOutcomeV1 {
-                state: ReportedEffectStateV1::Failed,
-                duration_ms: result.wall_time_ms,
-                error_type: Some("oom_killed".into()),
-            };
+        match scope.oom_kills {
+            None => {
+                return ReportedEffectOutcomeV1 {
+                    state: ReportedEffectStateV1::OutcomeAmbiguous,
+                    duration_ms: result.wall_time_ms,
+                    error_type: Some("resource_scope_oom_unobserved".into()),
+                }
+            }
+            Some(kills) if kills > 0 => {
+                return ReportedEffectOutcomeV1 {
+                    state: ReportedEffectStateV1::Failed,
+                    duration_ms: result.wall_time_ms,
+                    error_type: Some("oom_killed".into()),
+                }
+            }
+            Some(_) => {}
         }
     }
     let succeeded = result.enforcement.outcome == EnforcementOutcome::Enforced
@@ -382,6 +392,14 @@ impl RuntimeService {
         // child may have started.
         let (reported, sandbox) = match launched {
             Ok(result) => (reported_from_result(&result), Some(result)),
+            Err(error) if refused_before_launch(&error) => (
+                ReportedEffectOutcomeV1 {
+                    state: ReportedEffectStateV1::Failed,
+                    duration_ms: 0,
+                    error_type: Some("resource_scope_unverified_before_launch".into()),
+                },
+                None,
+            ),
             Err(error) => (
                 ReportedEffectOutcomeV1 {
                     state: ReportedEffectStateV1::OutcomeAmbiguous,
@@ -398,6 +416,18 @@ impl RuntimeService {
             sandbox,
         })
     }
+}
+
+/// The in-scope reporter refused before bwrap ran (limits differed from the
+/// expected values) and the scope was proven empty: no payload ever started.
+fn refused_before_launch(error: &recursive_agent_sandbox::SandboxError) -> bool {
+    use recursive_agent_sandbox::{SandboxError, SandboxFailureReason};
+    matches!(error, SandboxError::SetupFailed { enforcement }
+        if enforcement.reason_code == Some(SandboxFailureReason::ResourceScopeUnverified)
+            && enforcement
+                .resource_scope
+                .as_ref()
+                .is_some_and(|scope| !scope.limits_verified && scope.emptiness_proven))
 }
 
 fn sandbox_error_kind(error: &recursive_agent_sandbox::SandboxError) -> &'static str {
@@ -652,6 +682,46 @@ mod tests {
         let failed = reported_from_result(&result);
         assert_eq!(failed.state, ReportedEffectStateV1::Failed);
         assert_eq!(failed.error_type.as_deref(), Some("oom_killed"));
+        let scope = result
+            .enforcement
+            .resource_scope
+            .as_mut()
+            .ok_or("no resource scope evidence")?;
+        scope.oom_kills = None;
+        let unobserved = reported_from_result(&result);
+        assert_eq!(unobserved.state, ReportedEffectStateV1::OutcomeAmbiguous);
+        assert_eq!(
+            unobserved.error_type.as_deref(),
+            Some("resource_scope_oom_unobserved")
+        );
+        Ok(())
+    }
+
+    /// R05 claim 2: limits that differ from the expected values refuse inside
+    /// the scope before bwrap runs. The payload marker stays absent, the scope
+    /// is proven empty, and the outcome is a failure, never success.
+    #[test]
+    fn forge_scope_limit_mismatch_refuses_before_payload() -> TestResult {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                sandbox_engine::override_forge_expected_pids_for_test(None);
+            }
+        }
+        let _reset = Reset;
+        sandbox_engine::override_forge_expected_pids_for_test(Some(
+            sandbox_engine::FORGE_PIDS_MAX + 1,
+        ));
+        let (outcome, _scratch, fixture) = run_forge_script("printf x >> \"$2/launch-marker\"")?;
+        assert_eq!(fixture.launches(), 0, "payload ran with unverified limits");
+        assert_eq!(
+            outcome.outcome.reported.state,
+            ReportedEffectStateV1::Failed
+        );
+        assert_eq!(
+            outcome.outcome.reported.error_type.as_deref(),
+            Some("resource_scope_unverified_before_launch")
+        );
         Ok(())
     }
 
@@ -793,6 +863,13 @@ mod tests {
         )?;
         let scope = scope_of(&outcome)?;
         assert!(scope.oom_kills.is_some_and(|kills| kills >= 1), "{scope:?}");
+        // The scope's own ceiling, not a host-wide OOM, stopped the payload.
+        assert!(
+            scope
+                .memory_peak_bytes
+                .is_some_and(|peak| peak <= scope.memory_max_bytes),
+            "{scope:?}"
+        );
         assert_ne!(
             outcome.outcome.reported.state,
             ReportedEffectStateV1::Succeeded
