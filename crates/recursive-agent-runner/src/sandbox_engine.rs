@@ -83,23 +83,45 @@ const NETWORK_SYSCALLS: &[&str] = &[
 /// family, `bind`, `connect`, `listen`, `accept*`, `sendto`, `sendmsg`,
 /// address-carrying `recvfrom` and `recvmsg` stay EPERM.
 const NETWORK_MECHANISM: &str = "shared_host_network_seccomp_socket_denial_v2_af_unix_pair";
-/// Procfs layout inside the sandbox (R03 E-2, operator-approved, Forge-only).
+/// Procfs and namespace layout inside the sandbox (R03 E-2, operator-approved,
+/// Forge-only).
 ///
-/// Every dispatch keeps the historical empty `/proc` directory except a
-/// consumed Forge-root claim, which gets a fresh procfs instance. That is only
-/// safe because `--unshare-all` gives the payload a private PID namespace: the
-/// instance shows the sandbox's own process tree, and the user namespace makes
-/// `/proc/sys` and `/proc/sysrq-trigger` unwritable. The Rust toolchain needs
-/// it: glibc expands `$ORIGIN` RUNPATHs and `std::env::current_exe()` reads
-/// `/proc/self/exe`. The layout is derived from the dispatch authority, never
-/// from caller-supplied spec fields, and is bound into the policy digest.
+/// Every dispatch keeps the historical empty `/proc` directory and the shared
+/// host network namespace (seccomp supplies the network denial) except a
+/// consumed Forge-root claim, which gets a fresh procfs instance inside a
+/// private PID *and* private network namespace. Both are required: procfs
+/// shows the network namespace of the mounting process, so with a shared
+/// network namespace `/proc/net/{unix,tcp,route}` would expose host sockets
+/// and routes (re-review E2-1, measured). With a private one they are empty.
+/// The user namespace makes host-global `/proc/sys` and `/proc/sysrq-trigger`
+/// unwritable. The Rust toolchain needs procfs: glibc expands `$ORIGIN`
+/// RUNPATHs and `std::env::current_exe()` reads `/proc/self/exe`. The layout
+/// is derived from the dispatch authority, never from caller-supplied spec
+/// fields, and is bound into the policy digest. Still readable and accepted as
+/// LOW: `/proc/self/mountinfo` (host device and subvolume names),
+/// `/proc/kallsyms` names with zeroed addresses, `/proc/config.gz`,
+/// `/proc/modules`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ProcfsLayout {
-    /// `--dir /proc`: an empty directory, no procfs.
+    /// `--dir /proc`: an empty directory, no procfs; shared network namespace.
     EmptyDirV1,
-    /// `--proc /proc` under the mandatory private PID namespace.
-    PrivatePidNamespaceV1,
+    /// `--proc /proc` under mandatory private PID and network namespaces.
+    PrivatePidNetNamespaceV2,
+}
+
+/// Network mechanism label for the Forge layout: a private network namespace
+/// plus the unchanged v2 seccomp socket denial.
+const FORGE_NETWORK_MECHANISM: &str =
+    "private_network_namespace_and_seccomp_socket_denial_v2_af_unix_pair";
+
+impl ProcfsLayout {
+    fn network_mechanism(self) -> &'static str {
+        match self {
+            Self::EmptyDirV1 => NETWORK_MECHANISM,
+            Self::PrivatePidNetNamespaceV2 => FORGE_NETWORK_MECHANISM,
+        }
+    }
 }
 /// `(syscall, argument index, value)`: the syscall is denied unless argument
 /// `index` equals `value`. These are the only conditional rules.
@@ -311,7 +333,7 @@ impl DispatchToken {
     pub(crate) fn procfs_layout(&self) -> ProcfsLayout {
         match self.authority {
             DispatchAuthority::Parent { .. } => ProcfsLayout::EmptyDirV1,
-            DispatchAuthority::ForgeRoot { .. } => ProcfsLayout::PrivatePidNamespaceV1,
+            DispatchAuthority::ForgeRoot { .. } => ProcfsLayout::PrivatePidNetNamespaceV2,
         }
     }
 
@@ -450,6 +472,7 @@ struct PreparedSpec {
     write_roots: Vec<PinnedSource>,
     runtime_roots: Vec<PinnedSource>,
     policy_digest: String,
+    procfs_layout: Option<ProcfsLayout>,
 }
 
 #[derive(Debug)]
@@ -813,6 +836,7 @@ fn prepare(spec: &SandboxSpec) -> Result<PreparedSpec, SandboxError> {
         write_roots,
         runtime_roots,
         policy_digest,
+        procfs_layout: None,
     })
 }
 
@@ -1036,6 +1060,24 @@ fn execute_linux(
 ) -> Result<SandboxResult, SandboxError> {
     let launcher = Path::new(DEFAULT_LAUNCHER);
     let deadline = start + Duration::from_millis(spec.timeout_ms);
+    // Bind the authority-derived layout before any failure record can be
+    // produced, so a pre-launch failure is never digest-identical across
+    // layouts (re-review P4-1). Replaced by the full effective digest below.
+    let procfs = context.procfs_layout();
+    #[derive(Serialize)]
+    struct PreLaunchPolicy<'a> {
+        declared_digest: &'a str,
+        procfs_layout: ProcfsLayout,
+        network_mechanism: &'a str,
+    }
+    prepared.policy_digest = recursive_agent_contracts::content_digest(&PreLaunchPolicy {
+        declared_digest: &prepared.policy_digest,
+        procfs_layout: procfs,
+        network_mechanism: procfs.network_mechanism(),
+    })
+    .map_err(|error| SandboxError::Io(error.to_string()))?
+    .to_string();
+    prepared.procfs_layout = Some(procfs);
     context.validate_parent()?;
     for source in [&bwrap, &init, &prepared.command] {
         validate_source_still_named(source)?;
@@ -1082,7 +1124,6 @@ fn execute_linux(
         })?,
     );
     let nonce = setup_nonce()?;
-    let procfs = context.procfs_layout();
     let argv = build_argv(spec, &prepared, &init, seccomp.as_ref(), &nonce, procfs)?;
     #[derive(Serialize)]
     struct EffectivePolicy<'a> {
@@ -1148,7 +1189,7 @@ fn execute_linux(
         bash_trampoline_byte_digest: &bash_authority.byte_digest,
         launcher_identity: &bwrap.identity,
         launcher_byte_digest: &launcher_authority.byte_digest,
-        network_mechanism: NETWORK_MECHANISM,
+        network_mechanism: procfs.network_mechanism(),
         procfs_layout: procfs,
         seccomp_policy_digest: seccomp.as_ref().map(|policy| policy.digest.as_str()),
         authorization_binding_digest: &authorization.binding_digest,
@@ -1275,7 +1316,7 @@ fn execute_linux(
         private_pid_namespace: true,
         parent_death_control: true,
         network_isolated: seccomp.is_some(),
-        network_mechanism: Some(NETWORK_MECHANISM.into()),
+        network_mechanism: Some(procfs.network_mechanism().into()),
         seccomp_policy_digest: seccomp.as_ref().map(|policy| policy.digest.clone()),
         denied_network_syscalls: seccomp
             .as_ref()
@@ -1625,28 +1666,80 @@ fn consume_setup_proof(bytes: &mut Vec<u8>, nonce: &str) -> bool {
     true
 }
 
-/// A procfs instance is only private inside a private PID namespace. Refuse
-/// any argv that mounts procfs without `--unshare-all` or `--unshare-pid`
-/// before the `--` payload separator.
+/// Refuse any argv whose namespace and procfs shape disagrees with the
+/// authority-derived layout. Only the option list before the first `--` is
+/// considered, and it is parsed as (flag, operands) so an operand that happens
+/// to spell a flag cannot satisfy or defeat the check.
 fn require_pid_namespace_for_procfs(
     argv: &[String],
     procfs: ProcfsLayout,
 ) -> Result<(), SandboxError> {
-    let options = argv.split(|arg| arg == "--").next().unwrap_or(&[]);
-    let mounts_procfs = options.iter().any(|arg| arg == "--proc");
-    let private_pid = options
-        .iter()
-        .any(|arg| arg == "--unshare-all" || arg == "--unshare-pid");
-    let declared = procfs == ProcfsLayout::PrivatePidNamespaceV1;
-    if mounts_procfs != declared {
-        return Err(SandboxError::Io(
-            "procfs mount does not match the authority-derived layout".into(),
-        ));
+    let refuse = |why: &str| Err(SandboxError::Io(format!("sandbox layout refused: {why}")));
+    // Operand counts for every flag `build_argv` can emit before `--`.
+    fn operands(flag: &str) -> Option<usize> {
+        Some(match flag {
+            "--unshare-all" | "--share-net" | "--die-with-parent" | "--new-session"
+            | "--clearenv" => 0,
+            "--tmpfs" | "--dir" | "--dev" | "--proc" | "--seccomp" => 1,
+            "--setenv" | "--symlink" | "--ro-bind-fd" | "--bind-fd" => 2,
+            _ => return None,
+        })
     }
-    if mounts_procfs && !private_pid {
-        return Err(SandboxError::Io(
-            "private procfs requires a private PID namespace".into(),
-        ));
+    let mut index = 0;
+    let mut first = None;
+    let (mut unshare_all, mut share_net) = (false, false);
+    let mut proc_mounts = Vec::new();
+    let mut proc_dirs = 0;
+    while index < argv.len() && argv[index] != "--" {
+        let flag = argv[index].as_str();
+        let Some(count) = operands(flag) else {
+            return refuse(&format!("unknown launcher option {flag}"));
+        };
+        let args = argv
+            .get(index + 1..index + 1 + count)
+            .ok_or_else(|| SandboxError::Io("sandbox layout refused: truncated option".into()))?;
+        first.get_or_insert(flag);
+        match flag {
+            "--unshare-all" => unshare_all = true,
+            "--share-net" => share_net = true,
+            "--proc" => proc_mounts.push(args[0].as_str()),
+            "--dir" if args[0] == "/proc" => proc_dirs += 1,
+            _ => {}
+        }
+        // No other option may mount onto /proc or beneath it.
+        let target = match count {
+            1 if flag != "--seccomp" => Some(args[0].as_str()),
+            2 if flag != "--setenv" => Some(args[1].as_str()),
+            _ => None,
+        };
+        if let Some(target) = target {
+            let under_proc = target == "/proc" || target.starts_with("/proc/");
+            if under_proc && !matches!(flag, "--proc" | "--dir") {
+                return refuse(&format!("{flag} targets {target}"));
+            }
+        }
+        index += 1 + count;
+    }
+    if index == argv.len() {
+        return refuse("missing payload separator");
+    }
+    if first != Some("--unshare-all") || !unshare_all {
+        return refuse("namespaces must start with --unshare-all");
+    }
+    match procfs {
+        ProcfsLayout::EmptyDirV1 => {
+            if !proc_mounts.is_empty() || proc_dirs != 1 || !share_net {
+                return refuse("empty-dir layout requires exactly --dir /proc and --share-net");
+            }
+        }
+        ProcfsLayout::PrivatePidNetNamespaceV2 => {
+            if proc_mounts != ["/proc"] || proc_dirs != 0 {
+                return refuse("Forge layout requires exactly --proc /proc");
+            }
+            if share_net {
+                return refuse("private procfs requires a private network namespace");
+            }
+        }
     }
     Ok(())
 }
@@ -1662,11 +1755,13 @@ fn build_argv(
 ) -> Result<Vec<String>, SandboxError> {
     let proc_flag = match procfs {
         ProcfsLayout::EmptyDirV1 => "--dir",
-        ProcfsLayout::PrivatePidNamespaceV1 => "--proc",
+        ProcfsLayout::PrivatePidNetNamespaceV2 => "--proc",
     };
-    let mut argv: Vec<String> = vec![
-        "--unshare-all".into(),
-        "--share-net".into(),
+    let mut argv: Vec<String> = vec!["--unshare-all".into()];
+    if procfs == ProcfsLayout::EmptyDirV1 {
+        argv.push("--share-net".into());
+    }
+    argv.extend([
         "--die-with-parent".into(),
         "--new-session".into(),
         "--clearenv".into(),
@@ -1690,7 +1785,7 @@ fn build_argv(
         "--symlink".into(),
         "usr/lib64".into(),
         "/lib64".into(),
-    ];
+    ]);
     let mut parents = BTreeSet::new();
     for source in prepared
         .read_roots
@@ -1741,10 +1836,6 @@ fn build_argv(
     if let Some(policy) = seccomp {
         argv.extend(["--seccomp".into(), policy.file.as_raw_fd().to_string()]);
     }
-    // A procfs instance outside a private PID namespace exposes every host
-    // process. `--unshare-all` is the only namespace flag this layout emits;
-    // refuse rather than launch if that ever changes.
-    require_pid_namespace_for_procfs(&argv, procfs)?;
     argv.push("--".into());
     argv.push(path_to_string(&init.destination)?);
     argv.push("-c".into());
@@ -1753,6 +1844,9 @@ fn build_argv(
     argv.push(nonce.into());
     argv.push(path_to_string(&prepared.command.destination)?);
     argv.extend(spec.args.clone());
+    // Checked on the complete argv: a procfs instance outside private PID and
+    // network namespaces exposes host processes or host sockets and routes.
+    require_pid_namespace_for_procfs(&argv, procfs)?;
     Ok(argv)
 }
 
@@ -1790,7 +1884,9 @@ fn failed_record(
         private_pid_namespace: false,
         parent_death_control: false,
         network_isolated: false,
-        network_mechanism: None,
+        network_mechanism: prepared
+            .procfs_layout
+            .map(|layout| layout.network_mechanism().to_owned()),
         seccomp_policy_digest: None,
         denied_network_syscalls: Vec::new(),
         effective_operation_roots: prepared
@@ -2108,7 +2204,10 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let (token, _, _, _) = forge_dispatch_fixture(root.path())?;
-        assert_eq!(token.procfs_layout(), ProcfsLayout::PrivatePidNamespaceV1);
+        assert_eq!(
+            token.procfs_layout(),
+            ProcfsLayout::PrivatePidNetNamespaceV2
+        );
         let parent = DispatchToken::from_consumed(
             token.evidence.clone(),
             token.parent_store.clone(),
@@ -2119,28 +2218,118 @@ mod tests {
     }
 
     #[test]
-    fn procfs_guard_refuses_mismatch_and_missing_pid_namespace() {
+    fn prelaunch_digest_differs_by_layout() -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Serialize)]
+        struct PreLaunchPolicy<'a> {
+            declared_digest: &'a str,
+            procfs_layout: ProcfsLayout,
+            network_mechanism: &'a str,
+        }
+        let digest = |layout: ProcfsLayout| {
+            recursive_agent_contracts::content_digest(&PreLaunchPolicy {
+                declared_digest: "same-spec",
+                procfs_layout: layout,
+                network_mechanism: layout.network_mechanism(),
+            })
+        };
+        assert_ne!(
+            digest(ProcfsLayout::EmptyDirV1)?,
+            digest(ProcfsLayout::PrivatePidNetNamespaceV2)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn procfs_guard_refuses_mismatch_and_missing_namespaces() {
         let argv = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let ok = argv(&["--unshare-all", "--proc", "/proc", "--", "cmd"]);
-        assert!(require_pid_namespace_for_procfs(&ok, ProcfsLayout::PrivatePidNamespaceV1).is_ok());
-        let empty = argv(&["--unshare-all", "--dir", "/proc", "--", "cmd"]);
-        assert!(require_pid_namespace_for_procfs(&empty, ProcfsLayout::EmptyDirV1).is_ok());
-        // Declared procfs but argv has none, and the reverse.
-        assert!(
-            require_pid_namespace_for_procfs(&empty, ProcfsLayout::PrivatePidNamespaceV1).is_err()
-        );
-        assert!(require_pid_namespace_for_procfs(&ok, ProcfsLayout::EmptyDirV1).is_err());
-        // procfs without any PID namespace flag.
-        let host = argv(&["--unshare-user", "--proc", "/proc", "--", "cmd"]);
-        assert!(
-            require_pid_namespace_for_procfs(&host, ProcfsLayout::PrivatePidNamespaceV1).is_err()
-        );
-        // A namespace flag that appears only in payload args does not count.
+        let forge = ProcfsLayout::PrivatePidNetNamespaceV2;
+        let plain = ProcfsLayout::EmptyDirV1;
+        let ok_forge = argv(&["--unshare-all", "--proc", "/proc", "--", "cmd"]);
+        let ok_plain = argv(&[
+            "--unshare-all",
+            "--share-net",
+            "--dir",
+            "/proc",
+            "--",
+            "cmd",
+        ]);
+        assert!(require_pid_namespace_for_procfs(&ok_forge, forge).is_ok());
+        assert!(require_pid_namespace_for_procfs(&ok_plain, plain).is_ok());
+        // Layout mismatch in either direction.
+        assert!(require_pid_namespace_for_procfs(&ok_plain, forge).is_err());
+        assert!(require_pid_namespace_for_procfs(&ok_forge, plain).is_err());
+        // Forge layout with a shared network namespace (re-review E2-1).
+        let shared = argv(&[
+            "--unshare-all",
+            "--share-net",
+            "--proc",
+            "/proc",
+            "--",
+            "cmd",
+        ]);
+        assert!(require_pid_namespace_for_procfs(&shared, forge).is_err());
+        // procfs without --unshare-all, or --unshare-all only as an operand (G-1).
+        let host = argv(&["--proc", "/proc", "--", "cmd"]);
+        assert!(require_pid_namespace_for_procfs(&host, forge).is_err());
+        let operand = argv(&[
+            "--setenv",
+            "X",
+            "--unshare-all",
+            "--proc",
+            "/proc",
+            "--",
+            "cmd",
+        ]);
+        assert!(require_pid_namespace_for_procfs(&operand, forge).is_err());
         let smuggled = argv(&["--proc", "/proc", "--", "cmd", "--unshare-all"]);
-        assert!(
-            require_pid_namespace_for_procfs(&smuggled, ProcfsLayout::PrivatePidNamespaceV1)
-                .is_err()
-        );
+        assert!(require_pid_namespace_for_procfs(&smuggled, forge).is_err());
+        // procfs at another path, a second procfs, or a mount beneath /proc.
+        let elsewhere = argv(&["--unshare-all", "--proc", "/x", "--", "cmd"]);
+        assert!(require_pid_namespace_for_procfs(&elsewhere, forge).is_err());
+        let twice = argv(&[
+            "--unshare-all",
+            "--proc",
+            "/proc",
+            "--proc",
+            "/proc",
+            "--",
+            "cmd",
+        ]);
+        assert!(require_pid_namespace_for_procfs(&twice, forge).is_err());
+        let beneath = argv(&[
+            "--unshare-all",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/proc/sys",
+            "--",
+            "c",
+        ]);
+        assert!(require_pid_namespace_for_procfs(&beneath, forge).is_err());
+        // --unshare-all present but not the first option (m8).
+        let late = argv(&[
+            "--die-with-parent",
+            "--unshare-all",
+            "--proc",
+            "/proc",
+            "--",
+            "c",
+        ]);
+        assert!(require_pid_namespace_for_procfs(&late, forge).is_err());
+        // Unknown option or no separator.
+        let unknown = argv(&[
+            "--unshare-all",
+            "--bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--",
+            "c",
+        ]);
+        assert!(require_pid_namespace_for_procfs(&unknown, forge).is_err());
+        let open = argv(&["--unshare-all", "--proc", "/proc"]);
+        assert!(require_pid_namespace_for_procfs(&open, forge).is_err());
     }
 
     #[test]

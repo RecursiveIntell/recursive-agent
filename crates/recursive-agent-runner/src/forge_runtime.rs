@@ -590,7 +590,9 @@ mod tests {
                  n=0; for d in /proc/[0-9]*; do [ -e \"$d\" ] && n=$((n+1)); done\n\
                  if {{ echo x > /proc/sys/kernel/hostname; }} 2>/dev/null; then w=writable; else w=denied; fi\n\
                  if [ -e /proc/{host_pid} ]; then h=visible; else h=hidden; fi\n\
-                 printf 'exe=%s\\npids=%s\\nsys=%s\\nhost=%s\\n' \"$exe\" \"$n\" \"$w\" \"$h\" > \"$2/procfs-probe\""
+                 netns=$(readlink /proc/self/ns/net)\n\
+                 u=$(($(wc -l < /proc/net/unix) - 1)); r=$(($(wc -l < /proc/net/route) - 1))\n\
+                 printf 'exe=%s\\npids=%s\\nsys=%s\\nhost=%s\\nnetns=%s\\nunix=%s\\nroute=%s\\n' \"$exe\" \"$n\" \"$w\" \"$h\" \"$netns\" \"$u\" \"$r\" > \"$2/procfs-probe\""
             ),
             "forge-executor".into(),
         ];
@@ -614,6 +616,20 @@ mod tests {
         assert!(probe.contains("exe=/usr/bin/readlink"), "{probe}");
         assert!(probe.contains("sys=denied"), "{probe}");
         assert!(probe.contains("host=hidden"), "{probe}");
+        // Private network namespace: a different inode, and nothing in
+        // /proc/net (the host has hundreds of unix sockets and routes).
+        let host_netns = std::fs::read_link("/proc/self/ns/net")?;
+        assert!(
+            !probe.contains(&format!("netns={}", host_netns.display())),
+            "{probe}"
+        );
+        assert!(probe.contains("unix=0"), "{probe}");
+        assert!(probe.contains("route=0"), "{probe}");
+        assert!(!argv.iter().any(|arg| arg == "--share-net"));
+        assert_eq!(
+            sandbox.enforcement.network_mechanism.as_deref(),
+            Some("private_network_namespace_and_seccomp_socket_denial_v2_af_unix_pair")
+        );
         let pids: usize = probe
             .lines()
             .find_map(|line| line.strip_prefix("pids="))

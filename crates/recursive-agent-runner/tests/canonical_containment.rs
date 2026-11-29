@@ -492,6 +492,11 @@ fn parent_dispatch_keeps_empty_proc() -> TestResult {
     let argv = &result.enforcement.launcher_argv;
     assert!(argv.windows(2).any(|w| w[0] == "--dir" && w[1] == "/proc"));
     assert!(!argv.iter().any(|arg| arg == "--proc"));
+    assert!(argv.iter().any(|arg| arg == "--share-net"));
+    assert_eq!(
+        result.enforcement.network_mechanism.as_deref(),
+        Some("shared_host_network_seccomp_socket_denial_v2_af_unix_pair")
+    );
     Ok(())
 }
 
