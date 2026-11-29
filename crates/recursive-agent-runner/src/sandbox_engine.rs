@@ -856,7 +856,7 @@ pub(super) fn prepare_forge_authority(
     let prepared = prepare(spec)?;
     let launcher = pin_trusted_executable(Path::new(DEFAULT_LAUNCHER), "bubblewrap")?;
     let bash = pin_trusted_executable(Path::new(BASH_TRAMPOLINE), "bash_trampoline")?;
-    check_user_manager(&forge_runtime_dir())?;
+    check_user_manager(&forge_runtime_dir()?)?;
     let scope_launcher = Some(pin_trusted_executable(
         Path::new(SCOPE_LAUNCHER),
         "resource_scope_launcher",
@@ -2036,14 +2036,42 @@ pub(crate) fn override_forge_runtime_dir_for_test(dir: Option<String>) {
     });
 }
 
-/// The user manager's runtime directory, derived from the real uid only (never
-/// from the inherited environment).
-fn forge_runtime_dir() -> String {
+/// Translate `uid` through a `/proc/<pid>/uid_map` table into the parent
+/// namespace. The table is kernel-authored; an unmapped uid yields `None`.
+fn map_to_parent_uid(uid_map: &str, uid: u32) -> Option<u32> {
+    uid_map.lines().find_map(|line| {
+        let mut fields = line.split_whitespace().map(str::parse::<u32>);
+        let (Some(Ok(inside)), Some(Ok(outside)), Some(Ok(count)), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return None;
+        };
+        let offset = uid.checked_sub(inside)?;
+        (offset < count)
+            .then(|| outside.checked_add(offset))
+            .flatten()
+    })
+}
+
+/// The uid that owns the user manager. Inside a user namespace the runner's
+/// own uid is translated through the kernel's uid map; the environment is
+/// never consulted. Unmapped or unreadable fails closed.
+fn user_manager_uid() -> Result<u32, SandboxError> {
+    let uid = rustix::process::getuid().as_raw();
+    let table = std::fs::read_to_string("/proc/self/uid_map")
+        .map_err(|_| SandboxError::ResourceScopeUnavailable("uid map unreadable".into()))?;
+    map_to_parent_uid(&table, uid)
+        .ok_or_else(|| SandboxError::ResourceScopeUnavailable("runner uid is unmapped".into()))
+}
+
+/// The user manager's runtime directory, derived from the kernel uid map only
+/// (never from the inherited environment).
+fn forge_runtime_dir() -> Result<String, SandboxError> {
     #[cfg(test)]
     if let Some(dir) = FORGE_RUNTIME_DIR_OVERRIDE.with(|slot| slot.borrow().clone()) {
-        return dir;
+        return Ok(dir);
     }
-    format!("/run/user/{}", rustix::process::getuid().as_raw())
+    Ok(format!("/run/user/{}", user_manager_uid()?))
 }
 
 /// Fail closed unless a private user manager is reachable for this uid.
@@ -2081,9 +2109,9 @@ struct ForgeScope {
 impl ForgeScope {
     fn prepare(nonce: &str) -> Result<Self, SandboxError> {
         use nix::fcntl::OFlag;
-        let runtime_dir = forge_runtime_dir();
+        let runtime_dir = forge_runtime_dir()?;
         check_user_manager(&runtime_dir)?;
-        let uid = rustix::process::getuid().as_raw();
+        let uid = user_manager_uid()?;
         let token = nonce.rsplit(':').next().unwrap_or_default();
         if token.len() < 24 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(SandboxError::Io("setup nonce is not a hex token".into()));
@@ -2683,6 +2711,30 @@ mod tests {
         std::fs::create_dir(dir.path().join("cgroup.kill"))?; // unwritable as a file
         assert!(!prove_scope_empty(dir.path()));
         Ok(())
+    }
+
+    #[test]
+    fn uid_map_translation_is_exact_and_fails_closed() {
+        assert_eq!(
+            map_to_parent_uid("         0          0 4294967295\n", 1000),
+            Some(1000)
+        );
+        assert_eq!(
+            map_to_parent_uid("         0       1000          1\n", 0),
+            Some(1000)
+        );
+        assert_eq!(
+            map_to_parent_uid("         0       1000          1\n", 1),
+            None
+        );
+        assert_eq!(
+            map_to_parent_uid("100 200000 10\n0 1000 1\n", 105),
+            Some(200005)
+        );
+        assert_eq!(map_to_parent_uid("0 4294967295 2\n", 1), None); // overflow
+        assert_eq!(map_to_parent_uid("0 1000\n", 0), None); // malformed
+        assert_eq!(map_to_parent_uid("0 1000 1 9\n", 0), None); // extra field
+        assert_eq!(map_to_parent_uid("", 0), None);
     }
 
     #[test]
