@@ -2468,6 +2468,7 @@ mod pinned_root_tests {
             authorization: None,
             setup_proof_digest: None,
             setup_proof_verified: false,
+            resource_scope: None,
             reason_code: Some(reason_code),
         }
     }

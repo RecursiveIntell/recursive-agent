@@ -172,6 +172,24 @@ fn require_request_binding(
 }
 
 fn reported_from_result(result: &SandboxResult) -> ReportedEffectOutcomeV1 {
+    // R05: a scope not proven empty means a descendant may still be running,
+    // so the effect is ambiguous; an OOM kill is never a success.
+    if let Some(scope) = &result.enforcement.resource_scope {
+        if !scope.emptiness_proven {
+            return ReportedEffectOutcomeV1 {
+                state: ReportedEffectStateV1::OutcomeAmbiguous,
+                duration_ms: result.wall_time_ms,
+                error_type: Some("resource_scope_not_proven_empty".into()),
+            };
+        }
+        if scope.oom_kills.unwrap_or(0) > 0 {
+            return ReportedEffectOutcomeV1 {
+                state: ReportedEffectStateV1::Failed,
+                duration_ms: result.wall_time_ms,
+                error_type: Some("oom_killed".into()),
+            };
+        }
+    }
     let succeeded = result.enforcement.outcome == EnforcementOutcome::Enforced
         && !result.timed_out
         && !result.authority_terminated
@@ -573,6 +591,246 @@ mod tests {
         // Duplicate execute is refused and does not relaunch.
         assert!(service.execute_forge(&permit.permit_id, &request).is_err());
         assert_eq!(fixture.launches(), 1);
+        Ok(())
+    }
+
+    /// Run one Forge launch whose executor is `bash -c <script> forge-executor
+    /// <stage> <scratch>`. Returns the outcome and the scratch dir.
+    fn run_forge_script(
+        script: &str,
+    ) -> Result<(ForgeExecutionOutcomeV1, std::path::PathBuf, Fixture), Box<dyn std::error::Error>>
+    {
+        let mut fixture = Fixture::new()?;
+        fixture.enrollment.executor_args =
+            vec!["-c".into(), script.into(), "forge-executor".into()];
+        let service = fixture.service()?;
+        let request = fixture.request()?;
+        let permit = service.issue_forge_approval(&fixture.witness(&request)?)?;
+        let outcome = service.execute_forge(&permit.permit_id, &request)?;
+        let scratch = Path::new(&fixture.enrollment.effect.scratch_root).to_path_buf();
+        Ok((outcome, scratch, fixture))
+    }
+
+    fn scope_of(
+        outcome: &ForgeExecutionOutcomeV1,
+    ) -> Result<recursive_agent_sandbox::ResourceScopeEvidenceV1, Box<dyn std::error::Error>> {
+        Ok(outcome
+            .sandbox
+            .as_ref()
+            .ok_or("no sandbox result")?
+            .enforcement
+            .resource_scope
+            .clone()
+            .ok_or("Forge launch carried no resource scope evidence")?)
+    }
+
+    /// R05 outcome mapping: an unproven-empty scope is ambiguous and an OOM kill
+    /// is a failure, even when the payload's exit code is 0.
+    #[test]
+    fn scope_evidence_overrides_success_in_outcome_mapping() -> TestResult {
+        let (outcome, _scratch, _fixture) = run_forge_script("exit 0")?;
+        let mut result = outcome.sandbox.clone().ok_or("no sandbox result")?;
+        assert_eq!(
+            reported_from_result(&result).state,
+            ReportedEffectStateV1::Succeeded
+        );
+        let scope = result
+            .enforcement
+            .resource_scope
+            .as_mut()
+            .ok_or("no resource scope evidence")?;
+        scope.emptiness_proven = false;
+        let ambiguous = reported_from_result(&result);
+        assert_eq!(ambiguous.state, ReportedEffectStateV1::OutcomeAmbiguous);
+        let scope = result
+            .enforcement
+            .resource_scope
+            .as_mut()
+            .ok_or("no resource scope evidence")?;
+        scope.emptiness_proven = true;
+        scope.oom_kills = Some(1);
+        let failed = reported_from_result(&result);
+        assert_eq!(failed.state, ReportedEffectStateV1::Failed);
+        assert_eq!(failed.error_type.as_deref(), Some("oom_killed"));
+        Ok(())
+    }
+
+    /// R05: every Forge launch runs inside a runner-owned scope whose limits
+    /// are read back from the scope's own cgroup, bound into the record, and
+    /// the scope is proven empty afterwards. /tmp is a sized tmpfs.
+    #[test]
+    fn forge_launch_runs_inside_verified_resource_scope() -> TestResult {
+        let (outcome, _scratch, _fixture) = run_forge_script("printf x >> \"$2/launch-marker\"")?;
+        let sandbox = outcome.sandbox.as_ref().ok_or("no sandbox result")?;
+        assert_eq!(
+            outcome.outcome.reported.state,
+            ReportedEffectStateV1::Succeeded,
+            "stderr={}",
+            sandbox.stderr
+        );
+        assert_eq!(sandbox.enforcement.outcome, EnforcementOutcome::Enforced);
+        let scope = scope_of(&outcome)?;
+        assert_eq!(scope.mechanism, "systemd_user_scope_v1");
+        assert!(scope.limits_verified, "{scope:?}");
+        assert!(scope.emptiness_proven, "{scope:?}");
+        assert_eq!(scope.memory_swap_max_bytes, 0);
+        assert!(scope
+            .cgroup_path
+            .ends_with(&format!("app.slice/{}.scope", scope.unit)));
+        assert_eq!(scope.oom_kills, Some(0));
+        assert!(scope.pids_peak.is_some_and(|peak| peak >= 1));
+        let cg = Path::new("/sys/fs/cgroup").join(scope.cgroup_path.trim_start_matches('/'));
+        assert!(
+            !cg.exists(),
+            "scope cgroup survived the launch: {}",
+            cg.display()
+        );
+        let argv = &sandbox.enforcement.launcher_argv;
+        assert!(argv
+            .windows(3)
+            .any(|w| w[0] == "--size" && w[2] == "--tmpfs"));
+        assert!(sandbox
+            .enforcement
+            .trusted_executables
+            .iter()
+            .any(|e| e.role == "resource_scope_launcher" && e.path == "/usr/bin/systemd-run"));
+        Ok(())
+    }
+
+    /// Fork exhaustion is bounded by TasksMax: the payload cannot hold more
+    /// tasks than the scope allows. Plain `sleep` children are counted from the
+    /// payload's own side (bash cannot fork once the limit is hit).
+    #[test]
+    fn forge_scope_bounds_task_count() -> TestResult {
+        // Built with explicit "\n" + spaces: Rust `\` line continuation would
+        // strip the indentation Python needs.
+        let program = concat!(
+            "import os,signal,sys,time\n",
+            "kids=[]\n",
+            "try:\n",
+            "    for _ in range(400):\n",
+            "        p=os.fork()\n",
+            "        if p==0:\n",
+            "            time.sleep(5)\n",
+            "            os._exit(0)\n",
+            "        kids.append(p)\n",
+            "except OSError:\n",
+            "    pass\n",
+            "open(sys.argv[1]+'/forked','w').write(str(len(kids)))\n",
+            "for k in kids:\n",
+            "    os.kill(k,signal.SIGKILL)\n",
+        );
+        let (outcome, scratch, _fixture) =
+            run_forge_script(&format!("/usr/bin/python3.14 -c \"{program}\" \"$2\""))?;
+        let forked: u64 = std::fs::read_to_string(scratch.join("forked"))?
+            .trim()
+            .parse()?;
+        let scope = scope_of(&outcome)?;
+        assert!(forked < 400, "fork bomb not bounded: forked={forked}");
+        assert!(
+            forked < scope.pids_max,
+            "forked={forked} pids_max={}",
+            scope.pids_max
+        );
+        assert!(
+            scope.pids_peak.is_some_and(|peak| peak <= scope.pids_max),
+            "{scope:?}"
+        );
+        assert!(scope.emptiness_proven);
+        Ok(())
+    }
+
+    /// Writing past the scratch tmpfs size fails with ENOSPC inside the payload.
+    #[test]
+    fn forge_scope_bounds_tmp_scratch() -> TestResult {
+        let (outcome, scratch, _fixture) = run_forge_script(
+            "if /usr/bin/dd if=/dev/zero of=/tmp/fill bs=1M count=600 2>\"$2/dd.err\"; \
+             then echo wrote-all > \"$2/tmpfs\"; \
+             elif grep -q 'No space left' \"$2/dd.err\"; then echo enospc > \"$2/tmpfs\"; \
+             else echo other-failure > \"$2/tmpfs\"; fi; \
+             echo $(( $(stat -c %s /tmp/fill) / 1048576 )) >> \"$2/tmpfs\"",
+        )?;
+        let report = std::fs::read_to_string(scratch.join("tmpfs"))?;
+        let scope = scope_of(&outcome)?;
+        let mib: u64 = report
+            .lines()
+            .nth(1)
+            .ok_or("no size line")?
+            .trim()
+            .parse()?;
+        assert!(report.starts_with("enospc"), "{report}");
+        assert!(mib <= scope.scratch_tmpfs_bytes / 1_048_576, "{report}");
+        Ok(())
+    }
+
+    /// A setsid + double-fork escapee does not outlive the launch: the scope is
+    /// the kill domain and is proven empty before the outcome is reported.
+    #[test]
+    fn forge_scope_kills_setsid_escapee() -> TestResult {
+        let (outcome, scratch, _fixture) = run_forge_script(
+            "/usr/bin/setsid /usr/bin/bash -c '/usr/bin/sleep 60 & echo $! > \"$1/escapee\"' \
+             _ \"$2\"; /usr/bin/sleep 0.2; exit 0",
+        )?;
+        let scope = scope_of(&outcome)?;
+        assert!(scratch.join("escapee").exists(), "escapee never started");
+        assert!(scope.emptiness_proven, "{scope:?}");
+        let cg = Path::new("/sys/fs/cgroup").join(scope.cgroup_path.trim_start_matches('/'));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while cg.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!cg.exists(), "escapee scope still present");
+        Ok(())
+    }
+
+    /// Memory past MemoryMax is OOM-killed inside the scope and is never
+    /// reported as success. Bounded to the fixed 2 GiB ceiling (no swap).
+    #[test]
+    #[ignore = "allocates up to the 2 GiB Forge ceiling; run explicitly"]
+    fn forge_scope_oom_kill_is_never_success() -> TestResult {
+        let (outcome, _scratch, _fixture) = run_forge_script(
+            "/usr/bin/python3.14 -c 'b=[]\nwhile True: b.append(bytearray(64<<20))'",
+        )?;
+        let scope = scope_of(&outcome)?;
+        assert!(scope.oom_kills.is_some_and(|kills| kills >= 1), "{scope:?}");
+        assert_ne!(
+            outcome.outcome.reported.state,
+            ReportedEffectStateV1::Succeeded
+        );
+        assert_eq!(
+            outcome.outcome.reported.error_type.as_deref(),
+            Some("oom_killed")
+        );
+        assert!(scope.emptiness_proven);
+        Ok(())
+    }
+
+    /// No reachable user manager: refuse before consumption, zero launch, and
+    /// the permit stays issued (no silent fallback to an unscoped bwrap).
+    #[test]
+    fn forge_without_user_manager_refuses_before_consumption() -> TestResult {
+        let fixture = Fixture::new()?;
+        let service = fixture.service()?;
+        let request = fixture.request()?;
+        let permit = service.issue_forge_approval(&fixture.witness(&request)?)?;
+        let missing = Path::new(&fixture.enrollment.effect.scratch_root)
+            .join("no-user-manager")
+            .display()
+            .to_string();
+        sandbox_engine::override_forge_runtime_dir_for_test(Some(missing));
+        let result = service.execute_forge(&permit.permit_id, &request);
+        sandbox_engine::override_forge_runtime_dir_for_test(None);
+        assert!(
+            result.is_err(),
+            "launch without a user manager was not refused"
+        );
+        assert_eq!(fixture.launches(), 0);
+        assert_eq!(
+            service
+                .read_forge_approval(&permit.permit_id, &request)?
+                .status,
+            ForgeExecutionStatusV1::Issued
+        );
         Ok(())
     }
 

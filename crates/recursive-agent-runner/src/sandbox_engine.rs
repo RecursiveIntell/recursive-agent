@@ -6,8 +6,8 @@ use recursive_agent_policy::{
     PermitEvidenceStateV1, PermitEvidenceV1,
 };
 use recursive_agent_sandbox::{
-    EnforcementOutcome, EnforcementRecord, OperationRootEvidence, SandboxError,
-    SandboxFailureReason, SandboxMechanism, SandboxResult, SandboxSpec,
+    EnforcementOutcome, EnforcementRecord, OperationRootEvidence, ResourceScopeEvidenceV1,
+    SandboxError, SandboxFailureReason, SandboxMechanism, SandboxResult, SandboxSpec,
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -30,6 +30,32 @@ use std::time::{Duration, Instant};
 const DEFAULT_LAUNCHER: &str = "/usr/bin/bwrap";
 /// R05 resource owner for Forge-root launches (P3).
 const SCOPE_LAUNCHER: &str = "/usr/bin/systemd-run";
+const RESOURCE_MECHANISM: &str = "systemd_user_scope_v1";
+/// Fixed Forge ceilings (constants of the Forge layout, never read from the
+/// request or the enrollment). Sizing evidence: a fmt+clippy+test run of a
+/// small crate peaked at 66 MiB and 30 tasks (evidence/p3/sizing.txt).
+const FORGE_MEMORY_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const FORGE_PIDS_MAX: u64 = 256;
+const FORGE_CPU_QUOTA_PERCENT: u64 = 200;
+const FORGE_TMP_BYTES: u64 = 512 * 1024 * 1024;
+/// Bound on proving the scope empty after the launch returns.
+const SCOPE_EMPTY_DEADLINE: Duration = Duration::from_secs(3);
+/// Runs inside the scope, before bwrap. Reports the scope's own cgroup path
+/// and limits on a private report fd, runs bwrap with the report fd and the
+/// systemd-run fd closed, then reports exit status, oom kills and peaks.
+/// Arguments: nonce, report fd, bwrap fd, systemd-run fd, bwrap argv. Every
+/// value is runner-rendered; nothing caller-supplied reaches this text.
+const SCOPE_INIT_SCRIPT: &str = r#"set -u
+nonce=$1; rfd=$2; bfd=$3; sfd=$4; shift 4
+case "$rfd$bfd$sfd" in ''|*[!0-9]*) exit 125 ;; esac
+cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
+d=/sys/fs/cgroup$cg
+printf '%s pre|%s|%s|%s|%s|%s\n' "$nonce" "$cg" "$(cat "$d/memory.max")" "$(cat "$d/memory.swap.max")" "$(cat "$d/pids.max")" "$(cat "$d/cpu.max")" >&"$rfd" || exit 125
+eval "\"/proc/self/fd/$bfd\" \"\$@\" $rfd>&- $sfd<&-"
+rc=$?
+printf '%s post|%s|%s|%s|%s\n' "$nonce" "$rc" "$(sed -n 's/^oom_kill //p' "$d/memory.events")" "$(cat "$d/memory.peak")" "$(cat "$d/pids.peak")" >&"$rfd"
+exit "$rc"
+"#;
 const BASH_TRAMPOLINE: &str = "/usr/bin/bash";
 const FD_HYGIENE_SCRIPT: &str = r#"set -eu
 preserved_fds=$1
@@ -830,6 +856,7 @@ pub(super) fn prepare_forge_authority(
     let prepared = prepare(spec)?;
     let launcher = pin_trusted_executable(Path::new(DEFAULT_LAUNCHER), "bubblewrap")?;
     let bash = pin_trusted_executable(Path::new(BASH_TRAMPOLINE), "bash_trampoline")?;
+    check_user_manager(&forge_runtime_dir())?;
     let scope_launcher = Some(pin_trusted_executable(
         Path::new(SCOPE_LAUNCHER),
         "resource_scope_launcher",
@@ -1193,6 +1220,8 @@ fn execute_linux(
         seccomp_policy_digest: Option<&'a str>,
         authorization_binding_digest: &'a recursive_agent_contracts::ContentDigest,
         setup_proof_digest: recursive_agent_contracts::ContentDigest,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resource_policy: Option<ForgeResourcePolicy>,
     }
     let read_root_material = prepared
         .read_roots
@@ -1246,6 +1275,9 @@ fn execute_linux(
         seccomp_policy_digest: seccomp.as_ref().map(|policy| policy.digest.as_str()),
         authorization_binding_digest: &authorization.binding_digest,
         setup_proof_digest: recursive_agent_contracts::ContentDigest::compute(nonce.as_bytes()),
+        resource_policy: procfs
+            .resource_scoped()
+            .then_some(ForgeResourcePolicy::FIXED),
     })
     .map_err(|error| SandboxError::Io(error.to_string()))?
     .to_string();
@@ -1293,17 +1325,50 @@ fn execute_linux(
     if let Some(policy) = &seccomp {
         preserved.push(&policy.file);
     }
-    let child = spawn_bash_trampoline(&init, &bwrap, &preserved, &argv).map_err(|_| {
-        SandboxError::SetupFailed {
-            enforcement: Box::new(failed_record(
-                &prepared,
-                launcher,
-                Some(version.clone()),
-                argv.clone(),
-                SandboxFailureReason::LauncherSetupFailed,
-                EnforcementOutcome::Failed,
-            )),
+    let mut scope = match (&scope_launcher, procfs.resource_scoped()) {
+        (Some(_), true) => Some(ForgeScope::prepare(&nonce).map_err(|error| {
+            let _ = error;
+            SandboxError::SetupFailed {
+                enforcement: Box::new(failed_record(
+                    &prepared,
+                    launcher,
+                    Some(version.clone()),
+                    argv.clone(),
+                    SandboxFailureReason::ResourceScopeUnavailable,
+                    EnforcementOutcome::Unavailable,
+                )),
+            }
+        })?),
+        _ => None,
+    };
+    let spawned = match (scope.as_mut(), scope_launcher.as_ref()) {
+        (Some(forge_scope), Some(scope_source)) => {
+            let report_write = forge_scope
+                .report_write
+                .take()
+                .ok_or_else(|| SandboxError::Io("scope report pipe already consumed".into()))?;
+            let mut keep = preserved.clone();
+            keep.push(&bwrap.file);
+            keep.push(&report_write);
+            let scope_argv =
+                forge_scope.argv(&init, &bwrap, scope_source, &report_write, &nonce, &argv);
+            let env = [format!("XDG_RUNTIME_DIR={}", forge_scope.runtime_dir)];
+            let result = spawn_bash_trampoline(&init, scope_source, &keep, &scope_argv, &env);
+            drop(keep);
+            drop(report_write);
+            result
         }
+        _ => spawn_bash_trampoline(&init, &bwrap, &preserved, &argv, &[]),
+    };
+    let child = spawned.map_err(|_| SandboxError::SetupFailed {
+        enforcement: Box::new(failed_record(
+            &prepared,
+            launcher,
+            Some(version.clone()),
+            argv.clone(),
+            SandboxFailureReason::LauncherSetupFailed,
+            EnforcementOutcome::Failed,
+        )),
     })?;
     #[cfg(test)]
     run_post_spawn_test_hook(&context);
@@ -1325,41 +1390,60 @@ fn execute_linux(
                 EnforcementOutcome::Failed,
             )),
         })?;
-    let mut output = match supervise(child, deadline, output_limit, stderr_limit, Some(&context)) {
+    let supervised = supervise(child, deadline, output_limit, stderr_limit, Some(&context));
+    // The scope is the kill domain: whatever happened, prove it empty before
+    // any outcome is reported.
+    let scope_evidence = scope
+        .as_ref()
+        .map(|forge_scope| forge_scope.finalize(&nonce));
+    let mut output = match supervised {
         Ok(output) => output,
         Err(_) => {
-            return Err(SandboxError::SetupFailed {
-                enforcement: Box::new(failed_record(
-                    &prepared,
-                    launcher,
-                    Some(version),
-                    argv,
-                    SandboxFailureReason::LauncherTimedOut,
-                    EnforcementOutcome::Failed,
-                )),
-            });
-        }
-    };
-    if !consume_setup_proof(&mut output.stderr.bytes, &nonce) {
-        return Err(SandboxError::SetupFailed {
-            enforcement: Box::new(failed_record(
+            let mut record = failed_record(
                 &prepared,
                 launcher,
                 Some(version),
                 argv,
-                if output.timed_out {
-                    SandboxFailureReason::LauncherTimedOut
-                } else {
-                    SandboxFailureReason::LauncherSetupFailed
-                },
+                SandboxFailureReason::LauncherTimedOut,
                 EnforcementOutcome::Failed,
-            )),
+            );
+            record.resource_scope = scope_evidence;
+            return Err(SandboxError::SetupFailed {
+                enforcement: Box::new(record),
+            });
+        }
+    };
+    if !consume_setup_proof(&mut output.stderr.bytes, &nonce) {
+        let mut record = failed_record(
+            &prepared,
+            launcher,
+            Some(version),
+            argv,
+            if output.timed_out {
+                SandboxFailureReason::LauncherTimedOut
+            } else {
+                SandboxFailureReason::LauncherSetupFailed
+            },
+            EnforcementOutcome::Failed,
+        );
+        record.resource_scope = scope_evidence;
+        return Err(SandboxError::SetupFailed {
+            enforcement: Box::new(record),
         });
     }
+    // A resource-scoped launch is Enforced only when the limits were read back
+    // exactly and the scope was proven empty afterwards.
+    let scope_confirmed = scope_evidence.as_ref().map_or(true, |evidence| {
+        evidence.limits_verified && evidence.emptiness_proven
+    });
     enforce_retained_limit(&mut output.stderr, output_limit);
     let enforcement = EnforcementRecord {
         mechanism: SandboxMechanism::Bubblewrap,
-        outcome: EnforcementOutcome::Enforced,
+        outcome: if scope_confirmed {
+            EnforcementOutcome::Enforced
+        } else {
+            EnforcementOutcome::Failed
+        },
         policy_digest: prepared.policy_digest,
         launcher_path: DEFAULT_LAUNCHER.into(),
         launcher_version: Some(version),
@@ -1407,7 +1491,8 @@ fn execute_linux(
             recursive_agent_contracts::ContentDigest::compute(nonce.as_bytes()).to_string(),
         ),
         setup_proof_verified: true,
-        reason_code: None,
+        reason_code: (!scope_confirmed).then_some(SandboxFailureReason::ResourceScopeUnverified),
+        resource_scope: scope_evidence,
     };
     let wall_time_ms = u64::try_from(start.elapsed().as_millis())
         .map_err(|_| SandboxError::Wait("wall-time observation overflow".into()))?;
@@ -1479,7 +1564,7 @@ fn probe_version(
     if let Some(version) = take_bwrap_version_test_override() {
         return Ok(version);
     }
-    let child = spawn_bash_trampoline(bash, launcher, &[], &["--version".into()])
+    let child = spawn_bash_trampoline(bash, launcher, &[], &["--version".into()], &[])
         .map_err(|_| SandboxFailureReason::DescriptorTransferFailed)?;
     let output = supervise(
         child,
@@ -1607,6 +1692,7 @@ fn spawn_bash_trampoline(
     launcher: &PinnedSource,
     preserved: &[&File],
     argv: &[String],
+    extra_env: &[String],
 ) -> Result<ChildGuard, SandboxError> {
     use nix::fcntl::OFlag;
     use nix::spawn::{self, PosixSpawnAttr, PosixSpawnFileActions};
@@ -1677,6 +1763,8 @@ fn spawn_bash_trampoline(
         .map_err(|_| SandboxError::Io("launcher argument contains NUL".into()))?;
     let env = ["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C"]
         .into_iter()
+        .map(str::to_owned)
+        .chain(extra_env.iter().cloned())
         .map(CString::new)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| SandboxError::Io("fixed launcher environment contains NUL".into()))?;
@@ -1827,6 +1915,11 @@ fn build_argv(
         "/proc".into(),
         "--dev".into(),
         "/dev".into(),
+    ]);
+    if procfs.resource_scoped() {
+        argv.extend(["--size".into(), FORGE_TMP_BYTES.to_string()]);
+    }
+    argv.extend([
         "--tmpfs".into(),
         "/tmp".into(),
         "--symlink".into(),
@@ -1901,6 +1994,239 @@ fn build_argv(
     // network namespaces exposes host processes or host sockets and routes.
     require_pid_namespace_for_procfs(&argv, procfs)?;
     Ok(argv)
+}
+
+/// Fixed resource policy of the Forge layout, bound into the effective policy
+/// digest. Never derived from the request, the enrollment or the environment.
+#[derive(Debug, Clone, Copy, Serialize)]
+struct ForgeResourcePolicy {
+    mechanism: &'static str,
+    memory_max_bytes: u64,
+    memory_swap_max_bytes: u64,
+    pids_max: u64,
+    cpu_quota_percent: u64,
+    scratch_tmpfs_bytes: u64,
+}
+
+impl ForgeResourcePolicy {
+    const FIXED: Self = Self {
+        mechanism: RESOURCE_MECHANISM,
+        memory_max_bytes: FORGE_MEMORY_MAX_BYTES,
+        memory_swap_max_bytes: 0,
+        pids_max: FORGE_PIDS_MAX,
+        cpu_quota_percent: FORGE_CPU_QUOTA_PERCENT,
+        scratch_tmpfs_bytes: FORGE_TMP_BYTES,
+    };
+
+    fn cpu_max(self) -> String {
+        format!("{} 100000", self.cpu_quota_percent * 1000)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORGE_RUNTIME_DIR_OVERRIDE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn override_forge_runtime_dir_for_test(dir: Option<String>) {
+    FORGE_RUNTIME_DIR_OVERRIDE.with(|slot| {
+        slot.replace(dir);
+    });
+}
+
+/// The user manager's runtime directory, derived from the real uid only (never
+/// from the inherited environment).
+fn forge_runtime_dir() -> String {
+    #[cfg(test)]
+    if let Some(dir) = FORGE_RUNTIME_DIR_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return dir;
+    }
+    format!("/run/user/{}", rustix::process::getuid().as_raw())
+}
+
+/// Fail closed unless a private user manager is reachable for this uid.
+fn check_user_manager(runtime_dir: &str) -> Result<(), SandboxError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let uid = rustix::process::getuid().as_raw();
+    let unavailable = |why: &str| SandboxError::ResourceScopeUnavailable(why.into());
+    let dir = std::fs::symlink_metadata(runtime_dir)
+        .map_err(|_| unavailable("user runtime directory is missing"))?;
+    if !dir.is_dir() || dir.uid() != uid || dir.permissions().mode() & 0o077 != 0 {
+        return Err(unavailable(
+            "user runtime directory is not private to this uid",
+        ));
+    }
+    let socket = std::fs::symlink_metadata(Path::new(runtime_dir).join("systemd/private"))
+        .map_err(|_| unavailable("user manager socket is missing"))?;
+    if !socket.file_type().is_socket() || socket.uid() != uid {
+        return Err(unavailable("user manager socket is not owned by this uid"));
+    }
+    Ok(())
+}
+
+/// One runner-owned transient scope: unit name, its cgroup, and the private
+/// report pipe the in-scope reporter writes to.
+#[derive(Debug)]
+struct ForgeScope {
+    unit: String,
+    cgroup_rel: String,
+    cgroup_dir: PathBuf,
+    runtime_dir: String,
+    report_read: File,
+    report_write: Option<File>,
+}
+
+impl ForgeScope {
+    fn prepare(nonce: &str) -> Result<Self, SandboxError> {
+        use nix::fcntl::OFlag;
+        let runtime_dir = forge_runtime_dir();
+        check_user_manager(&runtime_dir)?;
+        let uid = rustix::process::getuid().as_raw();
+        let token = nonce.rsplit(':').next().unwrap_or_default();
+        if token.len() < 24 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SandboxError::Io("setup nonce is not a hex token".into()));
+        }
+        let unit = format!("ra-forge-{}", &token[..24]);
+        let cgroup_rel =
+            format!("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}.scope");
+        let cgroup_dir = PathBuf::from(format!("/sys/fs/cgroup{cgroup_rel}"));
+        if cgroup_dir.exists() {
+            return Err(SandboxError::ResourceScopeUnavailable(
+                "scope unit name is already in use".into(),
+            ));
+        }
+        let (read, write) = nix::unistd::pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
+            .map_err(|error| SandboxError::Io(error.to_string()))?;
+        Ok(Self {
+            unit,
+            cgroup_rel,
+            cgroup_dir,
+            runtime_dir,
+            report_read: File::from(read),
+            report_write: Some(File::from(write)),
+        })
+    }
+
+    fn argv(
+        &self,
+        init: &PinnedSource,
+        bwrap: &PinnedSource,
+        scope_launcher: &PinnedSource,
+        report_write: &File,
+        nonce: &str,
+        bwrap_argv: &[String],
+    ) -> Vec<String> {
+        let policy = ForgeResourcePolicy::FIXED;
+        let mut argv: Vec<String> = vec![
+            "--user".into(),
+            "--scope".into(),
+            "--quiet".into(),
+            "--collect".into(),
+            format!("--unit={}", self.unit),
+            "--slice=app.slice".into(),
+            "-p".into(),
+            format!("MemoryMax={}", policy.memory_max_bytes),
+            "-p".into(),
+            "MemorySwapMax=0".into(),
+            "-p".into(),
+            format!("TasksMax={}", policy.pids_max),
+            "-p".into(),
+            format!("CPUQuota={}%", policy.cpu_quota_percent),
+            "-p".into(),
+            "OOMPolicy=continue".into(),
+            "--".into(),
+            format!("/proc/self/fd/{}", init.file.as_raw_fd()),
+            "--noprofile".into(),
+            "--norc".into(),
+            "-c".into(),
+            SCOPE_INIT_SCRIPT.into(),
+            "recursive-agent-scope-init".into(),
+            nonce.into(),
+            report_write.as_raw_fd().to_string(),
+            bwrap.file.as_raw_fd().to_string(),
+            scope_launcher.file.as_raw_fd().to_string(),
+        ];
+        argv.extend(bwrap_argv.iter().cloned());
+        argv
+    }
+
+    /// Read the report, verify the limits the scope actually carries, and prove
+    /// the scope empty (killing it through `cgroup.kill` if anything remains).
+    fn finalize(&self, nonce: &str) -> ResourceScopeEvidenceV1 {
+        let policy = ForgeResourcePolicy::FIXED;
+        let report = read_scope_report(&self.report_read);
+        let field = |kind: &str| -> Option<Vec<String>> {
+            let prefix = format!("{nonce} {kind}|");
+            report
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix.as_str()))
+                .map(|rest| rest.split('|').map(str::to_owned).collect())
+        };
+        let limits_verified = field("pre").is_some_and(|pre| {
+            pre.len() == 5
+                && pre[0] == self.cgroup_rel
+                && pre[1] == policy.memory_max_bytes.to_string()
+                && pre[2] == "0"
+                && pre[3] == policy.pids_max.to_string()
+                && pre[4] == policy.cpu_max()
+        });
+        let post = field("post").filter(|post| post.len() == 4);
+        let number = |index: usize| {
+            post.as_ref()
+                .and_then(|values| values[index].trim().parse::<u64>().ok())
+        };
+        ResourceScopeEvidenceV1 {
+            mechanism: RESOURCE_MECHANISM.into(),
+            unit: self.unit.clone(),
+            cgroup_path: self.cgroup_rel.clone(),
+            memory_max_bytes: policy.memory_max_bytes,
+            memory_swap_max_bytes: policy.memory_swap_max_bytes,
+            pids_max: policy.pids_max,
+            cpu_max: policy.cpu_max(),
+            scratch_tmpfs_bytes: policy.scratch_tmpfs_bytes,
+            limits_verified,
+            oom_kills: number(1),
+            memory_peak_bytes: number(2),
+            pids_peak: number(3),
+            emptiness_proven: prove_scope_empty(&self.cgroup_dir),
+        }
+    }
+}
+
+fn read_scope_report(file: &File) -> String {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    let mut reader = file;
+    while bytes.len() < 4096 {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// True once the scope's cgroup holds no process or is gone. Anything still
+/// inside is killed through the user-writable `cgroup.kill`.
+fn prove_scope_empty(cgroup_dir: &Path) -> bool {
+    let deadline = Instant::now() + SCOPE_EMPTY_DEADLINE;
+    let mut killed = false;
+    loop {
+        match std::fs::read_to_string(cgroup_dir.join("cgroup.procs")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Ok(procs) if procs.trim().is_empty() => return true,
+            Ok(_) if !killed => {
+                killed = std::fs::write(cgroup_dir.join("cgroup.kill"), b"1").is_ok();
+            }
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// In-sandbox init: print the setup nonce, then exec the command with every
@@ -1988,6 +2314,7 @@ fn failed_record(
         authorization: None,
         setup_proof_digest: None,
         setup_proof_verified: false,
+        resource_scope: None,
         reason_code: Some(reason),
     }
 }
@@ -2310,6 +2637,54 @@ mod tests {
         Ok(())
     }
 
+    /// Kill-domain witness on a real transient scope that still holds a
+    /// process the bwrap PID namespace does not cover: `prove_scope_empty`
+    /// must kill it through `cgroup.kill` and observe the scope empty.
+    #[test]
+    fn prove_scope_empty_kills_a_lingering_scope_member() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let uid = rustix::process::getuid().as_raw();
+        let unit = format!("ra-p3-killtest-{}", std::process::id());
+        let status = Command::new("/usr/bin/systemd-run")
+            .args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--slice=app.slice",
+            ])
+            .arg(format!("--unit={unit}"))
+            .args(["--", "/usr/bin/bash", "-c"])
+            .arg("/usr/bin/setsid /usr/bin/sleep 60 </dev/null >/dev/null 2>&1 & exit 0")
+            .status()?;
+        assert!(status.success());
+        let dir = PathBuf::from(format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}.scope"
+        ));
+        let procs = std::fs::read_to_string(dir.join("cgroup.procs"))?;
+        assert!(
+            !procs.trim().is_empty(),
+            "fixture scope must still hold its member"
+        );
+        assert!(prove_scope_empty(&dir), "lingering member was not killed");
+        let gone = std::fs::read_to_string(dir.join("cgroup.procs"))
+            .map_or(true, |procs| procs.trim().is_empty());
+        assert!(gone);
+        Ok(())
+    }
+
+    /// Negative control: a scope whose member cannot be killed is never
+    /// reported empty (emptiness is observed, not assumed).
+    #[test]
+    fn prove_scope_empty_reports_false_when_member_survives(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("cgroup.procs"), "4242\n")?;
+        std::fs::create_dir(dir.path().join("cgroup.kill"))?; // unwritable as a file
+        assert!(!prove_scope_empty(dir.path()));
+        Ok(())
+    }
+
     #[test]
     #[allow(clippy::unwrap_used)]
     fn sandbox_init_closes_only_numeric_launcher_fds() {
@@ -2623,7 +2998,7 @@ mod tests {
         let launcher = pin_trusted_executable(Path::new(DEFAULT_LAUNCHER), "bubblewrap")?;
         let bash_fd = bash.file.as_raw_fd();
         let launcher_fd = launcher.file.as_raw_fd();
-        let child = spawn_bash_trampoline(&bash, &launcher, &[], &["--version".into()])?;
+        let child = spawn_bash_trampoline(&bash, &launcher, &[], &["--version".into()], &[])?;
 
         for source in [&bash, &launcher] {
             let flags = rustix::io::fcntl_getfd(source.file.as_fd())?;

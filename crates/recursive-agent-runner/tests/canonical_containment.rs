@@ -206,6 +206,7 @@ fn diagnostic_enforcement() -> EnforcementRecord {
         authorization: None,
         setup_proof_digest: None,
         setup_proof_verified: false,
+        resource_scope: None,
         reason_code: Some(SandboxFailureReason::LauncherTimedOut),
     }
 }
@@ -488,6 +489,13 @@ fn parent_dispatch_payload_inherits_no_descriptor() -> TestResult {
         "inherited fds: {}",
         result.stdout
     );
+    // Parent dispatch is never resource-scoped and keeps an unsized /tmp.
+    assert!(result.enforcement.resource_scope.is_none());
+    assert!(!result
+        .enforcement
+        .launcher_argv
+        .iter()
+        .any(|arg| arg == "--size"));
     Ok(())
 }
 
