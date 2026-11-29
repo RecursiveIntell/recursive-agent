@@ -28,6 +28,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const DEFAULT_LAUNCHER: &str = "/usr/bin/bwrap";
+/// R05 resource owner for Forge-root launches (P3).
+const SCOPE_LAUNCHER: &str = "/usr/bin/systemd-run";
 const BASH_TRAMPOLINE: &str = "/usr/bin/bash";
 const FD_HYGIENE_SCRIPT: &str = r#"set -eu
 preserved_fds=$1
@@ -116,6 +118,11 @@ const FORGE_NETWORK_MECHANISM: &str =
     "private_network_namespace_and_seccomp_socket_denial_v2_af_unix_pair";
 
 impl ProcfsLayout {
+    /// Only the Forge layout runs inside a resource scope (P3, R05).
+    fn resource_scoped(self) -> bool {
+        matches!(self, Self::PrivatePidNetNamespaceV2)
+    }
+
     fn network_mechanism(self) -> &'static str {
         match self {
             Self::EmptyDirV1 => NETWORK_MECHANISM,
@@ -480,12 +487,15 @@ pub(super) struct PreparedDispatch {
     prepared: PreparedSpec,
     launcher: PinnedSource,
     bash: PinnedSource,
+    /// Pinned `systemd-run`, present only for a resource-scoped (Forge) dispatch.
+    scope_launcher: Option<PinnedSource>,
 }
 
 impl PreparedDispatch {
     pub(super) fn executable_authority(&self) -> Vec<ExecutableAuthorityV1> {
         [&self.launcher, &self.bash, &self.prepared.command]
             .into_iter()
+            .chain(self.scope_launcher.as_ref())
             .filter_map(|source| source.executable_authority.clone())
             .collect()
     }
@@ -751,6 +761,7 @@ fn execute_prepared_runtime(
         prepared,
         launcher: pinned_launcher,
         bash,
+        scope_launcher,
     } = dispatch;
     #[cfg(not(target_os = "linux"))]
     {
@@ -773,6 +784,7 @@ fn execute_prepared_runtime(
             prepared,
             pinned_launcher,
             bash,
+            scope_launcher,
             start,
             authorization,
             context,
@@ -805,6 +817,28 @@ pub(super) fn prepare_authority(spec: &SandboxSpec) -> Result<PreparedDispatch, 
         prepared,
         launcher,
         bash,
+        scope_launcher: None,
+    })
+}
+
+/// Forge-root preparation: additionally pins , so a swap after
+/// issue changes the executable authority and refuses before consumption.
+pub(super) fn prepare_forge_authority(
+    spec: &SandboxSpec,
+) -> Result<PreparedDispatch, SandboxError> {
+    validate_timeout_and_command(spec)?;
+    let prepared = prepare(spec)?;
+    let launcher = pin_trusted_executable(Path::new(DEFAULT_LAUNCHER), "bubblewrap")?;
+    let bash = pin_trusted_executable(Path::new(BASH_TRAMPOLINE), "bash_trampoline")?;
+    let scope_launcher = Some(pin_trusted_executable(
+        Path::new(SCOPE_LAUNCHER),
+        "resource_scope_launcher",
+    )?);
+    Ok(PreparedDispatch {
+        prepared,
+        launcher,
+        bash,
+        scope_launcher,
     })
 }
 
@@ -1049,11 +1083,13 @@ fn hash_executable(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn execute_linux(
     spec: &SandboxSpec,
     mut prepared: PreparedSpec,
     bwrap: PinnedSource,
     init: PinnedSource,
+    scope_launcher: Option<PinnedSource>,
     start: Instant,
     authorization: AuthorizedContextEvidenceV1,
     context: DispatchToken,
@@ -1078,8 +1114,16 @@ fn execute_linux(
     .map_err(|error| SandboxError::Io(error.to_string()))?
     .to_string();
     prepared.procfs_layout = Some(procfs);
+    if procfs.resource_scoped() != scope_launcher.is_some() {
+        return Err(SandboxError::AuthorizationDenied(
+            "resource scope launcher does not match the authority-derived layout".into(),
+        ));
+    }
     context.validate_parent()?;
-    for source in [&bwrap, &init, &prepared.command] {
+    for source in [&bwrap, &init, &prepared.command]
+        .into_iter()
+        .chain(scope_launcher.as_ref())
+    {
         validate_source_still_named(source)?;
     }
     let version = probe_version(&init, &bwrap, deadline).map_err(|reason| {
@@ -1124,7 +1168,15 @@ fn execute_linux(
         })?,
     );
     let nonce = setup_nonce()?;
-    let argv = build_argv(spec, &prepared, &init, seccomp.as_ref(), &nonce, procfs)?;
+    let argv = build_argv(
+        spec,
+        &prepared,
+        &init,
+        seccomp.as_ref(),
+        &nonce,
+        procfs,
+        &[bwrap.file.as_raw_fd()],
+    )?;
     #[derive(Serialize)]
     struct EffectivePolicy<'a> {
         declared: &'a SandboxSpec,
@@ -1347,6 +1399,7 @@ fn execute_linux(
             .collect(),
         trusted_executables: [&bwrap, &init, &prepared.command]
             .into_iter()
+            .chain(scope_launcher.as_ref())
             .filter_map(|source| source.executable_authority.clone())
             .collect(),
         authorization: Some(authorization),
@@ -1589,9 +1642,6 @@ fn spawn_bash_trampoline(
         ));
     }
     for fd in &transferred {
-        // Austin Group Issue 411 requires a same-FD adddup2 spawn action to
-        // clear FD_CLOEXEC in the child even though raw dup2(fd, fd) would not.
-        // The parent descriptor flags are never modified.
         actions
             .add_dup2(*fd, *fd)
             .map_err(|error| SandboxError::Io(error.to_string()))?;
@@ -1680,7 +1730,7 @@ fn require_pid_namespace_for_procfs(
         Some(match flag {
             "--unshare-all" | "--share-net" | "--die-with-parent" | "--new-session"
             | "--clearenv" => 0,
-            "--tmpfs" | "--dir" | "--dev" | "--proc" | "--seccomp" => 1,
+            "--tmpfs" | "--dir" | "--dev" | "--proc" | "--seccomp" | "--size" => 1,
             "--setenv" | "--symlink" | "--ro-bind-fd" | "--bind-fd" => 2,
             _ => return None,
         })
@@ -1708,7 +1758,7 @@ fn require_pid_namespace_for_procfs(
         }
         // No other option may mount onto /proc or beneath it.
         let target = match count {
-            1 if flag != "--seccomp" => Some(args[0].as_str()),
+            1 if !matches!(flag, "--seccomp" | "--size") => Some(args[0].as_str()),
             2 if flag != "--setenv" => Some(args[1].as_str()),
             _ => None,
         };
@@ -1752,6 +1802,9 @@ fn build_argv(
     seccomp: Option<&SeccompPolicy>,
     nonce: &str,
     procfs: ProcfsLayout,
+    // Launcher descriptors that are open in the payload's init (bwrap does
+    // not close inherited fds) and must be closed before the command execs.
+    close_fds: &[i32],
 ) -> Result<Vec<String>, SandboxError> {
     let proc_flag = match procfs {
         ProcfsLayout::EmptyDirV1 => "--dir",
@@ -1839,7 +1892,7 @@ fn build_argv(
     argv.push("--".into());
     argv.push(path_to_string(&init.destination)?);
     argv.push("-c".into());
-    argv.push("printf '%s\\n' \"$1\" >&2; shift; exec \"$@\"".into());
+    argv.push(sandbox_init_script(close_fds)?);
     argv.push("recursive-agent-sandbox-init".into());
     argv.push(nonce.into());
     argv.push(path_to_string(&prepared.command.destination)?);
@@ -1848,6 +1901,24 @@ fn build_argv(
     // network namespaces exposes host processes or host sockets and routes.
     require_pid_namespace_for_procfs(&argv, procfs)?;
     Ok(argv)
+}
+
+/// In-sandbox init: print the setup nonce, then exec the command with every
+/// named launcher descriptor closed. Descriptor numbers are integers rendered
+/// by the runner, so nothing caller-supplied reaches the script text.
+fn sandbox_init_script(close_fds: &[i32]) -> Result<String, SandboxError> {
+    let mut closes = String::new();
+    for fd in close_fds {
+        if *fd <= 2 {
+            return Err(SandboxError::Io(
+                "launcher descriptor collides with standard streams".into(),
+            ));
+        }
+        closes.push_str(&format!(" {fd}<&-"));
+    }
+    Ok(format!(
+        "printf '%s\\n' \"$1\" >&2; shift; exec \"$@\"{closes}"
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -2237,6 +2308,15 @@ mod tests {
             digest(ProcfsLayout::PrivatePidNetNamespaceV2)?
         );
         Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn sandbox_init_closes_only_numeric_launcher_fds() {
+        let script = sandbox_init_script(&[13, 21]).unwrap();
+        assert!(script.ends_with("exec \"$@\" 13<&- 21<&-"), "{script}");
+        assert!(sandbox_init_script(&[2]).is_err());
+        assert!(sandbox_init_script(&[]).unwrap().ends_with("exec \"$@\""));
     }
 
     #[test]

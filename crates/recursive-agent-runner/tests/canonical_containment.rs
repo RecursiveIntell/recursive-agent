@@ -463,6 +463,34 @@ fn network_socket_creation_receives_eperm_under_enforcement() -> TestResult {
     Ok(())
 }
 
+/// No launcher or authority descriptor reaches an ordinary native payload.
+/// Probes every fd 3..1024 with fstat; works without procfs.
+#[test]
+fn parent_dispatch_payload_inherits_no_descriptor() -> TestResult {
+    let spec = SandboxSpec {
+        command: canonical_system_python()?,
+        args: vec![
+            "-c".into(),
+            "import os\nopen_fds=[]\nfor fd in range(3,1024):\n try:\n  os.fstat(fd); open_fds.append(fd)\n except OSError: pass\nprint(open_fds)".into(),
+        ],
+        allowed_read_paths: vec![],
+        allowed_write_paths: vec![],
+        allow_network: false,
+        timeout_ms: 2_000,
+        max_output_bytes: 1_024,
+    };
+    let result = execute(&spec)?;
+    assert_eq!(result.enforcement.outcome, EnforcementOutcome::Enforced);
+    assert_eq!(result.exit_code, Some(0), "stderr={}", result.stderr);
+    assert_eq!(
+        result.stdout.trim(),
+        "[]",
+        "inherited fds: {}",
+        result.stdout
+    );
+    Ok(())
+}
+
 /// E-2 negative witness: an ordinary (parent-authority) native dispatch
 /// still gets an empty `/proc` and no `/proc/self/exe`.
 #[test]

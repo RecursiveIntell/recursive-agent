@@ -259,7 +259,7 @@ impl RuntimeService {
         forge_staging::validate_staged_inputs(&enrollment.effect, &witness.request)
             .map_err(staging)?;
         let spec = enrollment.sandbox_spec(&witness.request);
-        let prepared = sandbox_engine::prepare_authority(&spec).map_err(sandbox_error)?;
+        let prepared = sandbox_engine::prepare_forge_authority(&spec).map_err(sandbox_error)?;
         let store = self.forge_store()?;
         let permit = store.issue_forge(&enrolled, prepared.executable_authority(), now)?;
         let record = store.state(&permit.permit_id)?;
@@ -317,7 +317,7 @@ impl RuntimeService {
         hook.after_staged_validation();
         // 3. pin executables; identical bytes or nothing is consumed.
         let spec = enrollment.sandbox_spec(request);
-        let prepared = sandbox_engine::prepare_authority(&spec).map_err(sandbox_error)?;
+        let prepared = sandbox_engine::prepare_forge_authority(&spec).map_err(sandbox_error)?;
         if prepared.executable_authority() != record.permit.executable_authority {
             return Err(RuntimeServiceError::ForgeSandbox(
                 "prepared executable bytes differ from issued authority".into(),
@@ -591,6 +591,7 @@ mod tests {
                  if {{ echo x > /proc/sys/kernel/hostname; }} 2>/dev/null; then w=writable; else w=denied; fi\n\
                  if [ -e /proc/{host_pid} ]; then h=visible; else h=hidden; fi\n\
                  netns=$(readlink /proc/self/ns/net)\n\
+                 /usr/bin/python3.14 -c \"import os,sys;s='fds='+' '.join(str(n) for n in range(3,1024) if os.path.exists(f'/proc/self/fd/{{n}}'));open(sys.argv[1],'w').write(s)\" \"$2/fd-probe\"\n\
                  u=$(($(wc -l < /proc/net/unix) - 1)); r=$(($(wc -l < /proc/net/route) - 1))\n\
                  printf 'exe=%s\\npids=%s\\nsys=%s\\nhost=%s\\nnetns=%s\\nunix=%s\\nroute=%s\\n' \"$exe\" \"$n\" \"$w\" \"$h\" \"$netns\" \"$u\" \"$r\" > \"$2/procfs-probe\""
             ),
@@ -624,6 +625,17 @@ mod tests {
             "{probe}"
         );
         assert!(probe.contains("unix=0"), "{probe}");
+        // No inherited descriptor reaches the payload: an fstat-style sweep of
+        // fds 3..1023 inside the sandbox finds nothing open (bwrap does not
+        // close inherited fds; this proves the init's own closes).
+        let fds = std::fs::read_to_string(
+            Path::new(&fixture.enrollment.effect.scratch_root).join("fd-probe"),
+        )?;
+        assert_eq!(
+            fds.trim(),
+            "fds=",
+            "inherited descriptors reached the payload"
+        );
         assert!(probe.contains("route=0"), "{probe}");
         assert!(!argv.iter().any(|arg| arg == "--share-net"));
         assert_eq!(
