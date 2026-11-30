@@ -29,9 +29,9 @@ use recursive_agent_contracts::{
 };
 use recursive_agent_policy::{
     looks_like_credential_material, CampaignFundingAuthorityV1, CampaignInferenceContextV2,
-    CampaignInferenceTicketV2, FamilyAuthorityStore, InferenceBudgetTermsV1, InferenceSendRecordV1,
-    InferenceSendRequestV1, InferenceSettlementV1, NormalChatEgressGrantStore,
-    NormalChatGrantAuthorityV1, PolicyError,
+    CampaignInferenceLookupV1, CampaignInferenceTicketV2, FamilyAuthorityStore,
+    InferenceBudgetTermsV1, InferenceSendRecordV1, InferenceSendRequestV1, InferenceSettlementV1,
+    NormalChatEgressGrantStore, NormalChatGrantAuthorityV1, PolicyError,
 };
 
 use crate::Clock;
@@ -500,21 +500,17 @@ impl CampaignInferenceService {
         &self,
         request: &InferenceSendRequestV1,
     ) -> Result<Option<InferenceSendRecordV1>, CampaignInferenceDenialV1> {
-        // History must validate first so "absent" can never hide a broken bank.
-        self.family
-            .campaign_inference_status(&self.grants)
-            .map_err(|error| owner_error(&error))?;
-        match self.family.read_campaign_inference(&self.grants, request) {
-            Ok(record) => Ok(Some(record)),
-            Err(PolicyError::PermitStateConflict) => {
-                Err(CampaignInferenceDenialV1::RequestMismatch)
-            }
-            // The owner reports an unknown permit as its generic invalid
-            // identity error, only after history validated above. Every other
-            // failure (I/O, JSON, overrun) fails closed instead of reading as
-            // "absent".
-            Err(PolicyError::InvalidLease(_)) => Ok(None),
-            Err(other) => Err(owner_error(&other)),
+        // One locked owner read: history validates first, then a closed
+        // lookup. Only a validated bank without this permit reads as absent;
+        // every owner failure (I/O, JSON, history, root) fails closed.
+        match self
+            .family
+            .lookup_campaign_inference(&self.grants, request)
+            .map_err(|error| owner_error(&error))?
+        {
+            CampaignInferenceLookupV1::Absent => Ok(None),
+            CampaignInferenceLookupV1::Mismatch => Err(CampaignInferenceDenialV1::RequestMismatch),
+            CampaignInferenceLookupV1::Found(record) => Ok(Some(*record)),
         }
     }
 

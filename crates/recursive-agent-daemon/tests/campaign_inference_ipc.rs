@@ -17,6 +17,7 @@ use recursive_agent_daemon::campaign_wire::{
 use recursive_agent_daemon::{decode_request_frame, IpcDecodeError};
 use recursive_agent_runner::CampaignInferenceDenialV1 as Denial;
 use serde_json::{json, Value};
+use std::fs;
 
 fn start(campaign: &Campaign) -> Result<Daemon, Boxed> {
     Daemon::start(Some(&campaign.context_path), &ALL_TARIFF_IDS)
@@ -976,6 +977,39 @@ fn readback_is_nonauthorizing_and_never_creates_state() -> TestResult {
         "stale_lease"
     );
     assert_eq!(campaign.status()?.reserved_sends, 0);
+    Ok(())
+}
+
+#[test]
+fn readback_fails_closed_when_the_bank_cannot_be_read() -> TestResult {
+    // "absent" must mean only "a validated bank has no record for this
+    // attempt". A bank the owner cannot read must never be reported as absent.
+    let campaign = Campaign::new(4)?;
+    let daemon = start(&campaign)?;
+    let digest = digest_of("r");
+    assert_eq!(
+        readback_state(&daemon, "session-a", "attempt-1", &digest)?,
+        "absent"
+    );
+    let bank = campaign.family_dir.path().join("inference-budget.v2.json");
+    let original = fs::read(&bank)?;
+    let mut corrupted = original.clone();
+    let last = corrupted.len() - 1;
+    corrupted[last] = b' ';
+    fs::write(&bank, &corrupted)?;
+    let (id, response) = daemon.call(readback_req("session-a", "attempt-1", &digest))?;
+    assert_eq!(response["request_id"], id);
+    assert_eq!(
+        code(&response).as_deref(),
+        Some("owner_error"),
+        "{response}"
+    );
+    // Restoring the exact bytes restores the nonauthorizing absent reading.
+    fs::write(&bank, &original)?;
+    assert_eq!(
+        readback_state(&daemon, "session-a", "attempt-1", &digest)?,
+        "absent"
+    );
     Ok(())
 }
 

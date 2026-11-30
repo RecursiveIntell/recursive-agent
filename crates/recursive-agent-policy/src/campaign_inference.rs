@@ -1,5 +1,13 @@
 //! Explicit V2 monetary accounting at the enrolled original family. No egress.
 use super::*;
+
+/// Closed result of [`FamilyAuthorityStore::lookup_campaign_inference`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CampaignInferenceLookupV1 {
+    Absent,
+    Mismatch,
+    Found(Box<InferenceSendRecordV1>),
+}
 const SCHEMA_V2: &str = "recursive-agent.campaign-inference-budget/v2";
 pub(super) const STATE_V2: &str = "inference-budget.v2.json";
 
@@ -348,6 +356,24 @@ impl FamilyAuthorityStore {
                 return Err(PolicyError::PermitStateConflict);
             }
             Ok(record.clone())
+        })
+    }
+    /// Closed, nonauthorizing lookup of one attempt under a single lock, after
+    /// the whole bank history validated. `Absent` means only "no record holds
+    /// this permit"; a different request under the same permit is `Mismatch`.
+    /// Every other failure (I/O, JSON, history, root) is an error, so a
+    /// broken bank can never read as absent.
+    pub fn lookup_campaign_inference(
+        &self,
+        grants: &NormalChatEgressGrantStore,
+        request: &InferenceSendRequestV1,
+    ) -> Result<CampaignInferenceLookupV1, PolicyError> {
+        self.with_campaign_history(grants, |state, _, _| {
+            Ok(match state.sends.get(&request.permit_id) {
+                None => CampaignInferenceLookupV1::Absent,
+                Some(record) if record.request != *request => CampaignInferenceLookupV1::Mismatch,
+                Some(record) => CampaignInferenceLookupV1::Found(Box::new(record.clone())),
+            })
         })
     }
     pub fn campaign_inference_status(
