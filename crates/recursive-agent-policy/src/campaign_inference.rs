@@ -283,6 +283,42 @@ impl FamilyAuthorityStore {
             self.write_campaign_bank(&state, association, grant)
         })
     }
+    /// Records the single terminal `Unknown` outcome for a dispatch whose
+    /// runtime ticket was lost (crash/restart). Same history lock and
+    /// expiry-tolerant path as settlement. It only fills the empty settlement
+    /// of a record that was dispatched; it never touches `reserved_at` or
+    /// `dispatched_at`, never frees money (every reservation stays fully
+    /// charged), and refuses a record that is unknown, mismatched, not yet
+    /// dispatched, or already settled (even with the same evidence, so a
+    /// second quarantine cannot be mistaken for the first).
+    ///
+    /// Caller contract: the owner cannot see other processes' live tickets.
+    /// The daemon must call this only for records whose ticket does not exist
+    /// in the current process (startup recovery), never from IPC input alone.
+    pub fn quarantine_orphaned_campaign_inference(
+        &self,
+        grants: &NormalChatEgressGrantStore,
+        request: &InferenceSendRequestV1,
+        evidence_digest: ContentDigest,
+    ) -> Result<(), PolicyError> {
+        self.with_campaign_history(grants, |mut state, association, grant| {
+            let record = state
+                .sends
+                .get_mut(&request.permit_id)
+                .ok_or_else(invalid)?;
+            if record.request != *request {
+                return Err(PolicyError::PermitStateConflict);
+            }
+            if record.dispatched_at.is_none() {
+                return Err(invalid());
+            }
+            if record.settlement.is_some() {
+                return Err(PolicyError::PermitStateConflict);
+            }
+            record.settlement = Some(InferenceSettlementV1::Unknown { evidence_digest });
+            self.write_campaign_bank(&state, association, grant)
+        })
+    }
     /// Exact nonauthorizing readback. Never initializes state or recreates tickets.
     pub fn read_campaign_inference(
         &self,

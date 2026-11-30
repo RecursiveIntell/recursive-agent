@@ -1,5 +1,6 @@
 //! Static allowlist and durable, single-use capability leases.
 
+mod anthropic_tariff;
 mod context_authority;
 mod forge_approval;
 use forge_approval::ForgeIssuance;
@@ -21,6 +22,7 @@ mod normal_chat_session_control;
 mod normal_chat_settlement_v2;
 mod normal_chat_terminal_metadata_v2;
 mod strict_permit_state;
+pub use anthropic_tariff::*;
 pub use context_authority::*;
 pub use normal_chat_attempt_v2::*;
 pub use normal_chat_egress::*;
