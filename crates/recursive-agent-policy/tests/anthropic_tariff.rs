@@ -108,6 +108,8 @@ fn table_constants_equal_snapshot_rates_and_source_digest() -> TestResult {
         (2_000, 10_000)
     );
     assert_eq!(haiku.max_input_tokens_cap, 100_000);
+    // Program pin: no entry admits an effectively unbounded per-send input quote.
+    assert_eq!(sonnet.max_input_tokens_cap, 100_000);
     for e in &ANTHROPIC_LIST_TARIFF_TABLE_V1 {
         assert_eq!(e.source_sha256, SNAPSHOT_SHA256);
         assert_eq!(e.retrieved_on, "2026-11-29");

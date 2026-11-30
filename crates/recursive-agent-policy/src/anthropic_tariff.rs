@@ -85,9 +85,10 @@ pub const ANTHROPIC_LIST_TARIFF_TABLE_V1: [AnthropicListTariffEntryV1; 2] = [
         reasoning_effort: Cow::Borrowed("none"),
         input_nanodollars_per_token: 2_000,
         output_nanodollars_per_token: 10_000,
-        // The snapshot lists no Sonnet tier boundary: the only ceiling is the
-        // owner's own 2^53-1 limit check; each campaign picks its own bound.
-        max_input_tokens_cap: (1 << 53) - 1,
+        // The snapshot lists no Sonnet tier boundary. The program still pins a
+        // per-send input ceiling (same 100k bound as Haiku) so no Sonnet campaign
+        // can be enrolled with an effectively unbounded per-send input quote.
+        max_input_tokens_cap: 100_000,
         source_url: Cow::Borrowed(SOURCE_URL),
         retrieved_on: Cow::Borrowed(RETRIEVED_ON),
         source_sha256: Cow::Borrowed(ANTHROPIC_TARIFF_SOURCE_SHA256),
@@ -128,7 +129,7 @@ pub fn admit_anthropic_terms(
     if terms.api_mode != entry.api_mode {
         return Err(refuse("api mode differs from the tariff entry"));
     }
-    if terms.reasoning_effort != "none" {
+    if terms.reasoning_effort != entry.reasoning_effort {
         return Err(refuse("reasoning effort must be none"));
     }
     if terms.limits.input_nanodollars_per_token != entry.input_nanodollars_per_token {
