@@ -4,6 +4,7 @@
 //! effect boundary. A later admitted phase may place transport around these
 //! data shapes; Phase 1 only shares the canonical bounded RunSpec decoder.
 
+pub mod campaign_wire;
 pub mod protocol;
 pub mod repo_audit;
 pub mod server;

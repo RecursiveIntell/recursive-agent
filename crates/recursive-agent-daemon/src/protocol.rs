@@ -98,6 +98,17 @@ pub fn decode_frame_payload(input: &[u8]) -> Result<&[u8], FrameDecodeError> {
     })
 }
 
+/// Serde treats a missing `Option` field as `None`. The campaign settle verb is
+/// closed and every key is required (explicit `null` where a value does not
+/// apply), so an absent key must be a decode failure, not a silent `None`.
+fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
 /// Closed request envelope carried inside one admitted frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -269,6 +280,49 @@ pub enum IpcRequestV1 {
     ForgeExecute {
         permit_id: CurrentPermitId,
         request: Box<ForgeApprovalRequestV1>,
+    },
+    /// Idempotent full reservation of one physical inference attempt against
+    /// the enrolled campaign bank. The caller supplies no permit id: the
+    /// daemon derives the reservation key from the bound root, the software
+    /// generation, the session and the idempotency `attempt_key`. Refused with
+    /// `owner_not_configured` unless started with `--campaign-inference-context`.
+    InferenceReserve {
+        session_ref: String,
+        attempt_key: String,
+        software_generation: String,
+        route_id: String,
+        model: String,
+        api_mode: String,
+        request_digest: String,
+        max_input_tokens: u64,
+        max_output_tokens: u64,
+    },
+    /// Once-only begin for a reservation made by this daemon process. Returns
+    /// the closed transport lease; a lost acknowledgement is never retriable.
+    InferenceBegin {
+        reservation_ref: String,
+        request_digest: String,
+    },
+    /// Consume the live lease and record the single immutable outcome. For
+    /// `observed` supply `response_digest` and both token counts; for
+    /// `unknown` supply only `evidence_digest`.
+    InferenceSettle {
+        lease_ref: String,
+        outcome: String,
+        #[serde(deserialize_with = "required_nullable")]
+        response_digest: Option<String>,
+        #[serde(deserialize_with = "required_nullable")]
+        evidence_digest: Option<String>,
+        #[serde(deserialize_with = "required_nullable")]
+        input_tokens: Option<u64>,
+        #[serde(deserialize_with = "required_nullable")]
+        output_tokens: Option<u64>,
+    },
+    /// Non-authorizing readback of one attempt. Never creates a ticket.
+    InferenceReadback {
+        session_ref: String,
+        attempt_key: String,
+        request_digest: String,
     },
 }
 

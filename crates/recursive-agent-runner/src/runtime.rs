@@ -255,6 +255,10 @@ pub enum RuntimeServiceError {
     /// No Forge enrollment is configured on this runtime.
     #[error("Forge execution is disabled in this runtime composition")]
     ForgeDisabled,
+    /// Campaign inference is a dedicated root; it cannot coexist with another
+    /// authority, and only one enrollment may be installed.
+    #[error("campaign inference enrollment conflicts with another configured authority")]
+    CampaignEnrollmentConflict,
     /// Forge is a dedicated root; it cannot coexist with another authority.
     #[error("Forge enrollment conflicts with another configured effect authority")]
     ForgeEnrollmentConflict,
@@ -540,6 +544,9 @@ pub struct RuntimeService {
     context_authority: Option<recursive_agent_policy::ContextAuthorityAccess>,
     /// Dedicated Forge root enrollment; exclusive with every other authority.
     forge: Option<ForgeEnrollmentV1>,
+    /// Dedicated campaign-inference enrollment; exclusive with every other
+    /// authority root (it is a monetary root, not an effect root).
+    campaign: Option<crate::CampaignInferenceService>,
 }
 
 impl RuntimeService {
@@ -568,7 +575,28 @@ impl RuntimeService {
             production_approval_verifier: None,
             context_authority: None,
             forge: None,
+            campaign: None,
         }
+    }
+
+    /// Install the dedicated campaign-inference root. Startup-only: the
+    /// enrollment is loaded from operator-owned files by the binary, never
+    /// from IPC. Exclusive with every other authority root, like Forge.
+    pub fn with_campaign_inference(
+        mut self,
+        service: crate::CampaignInferenceService,
+    ) -> Result<Self, RuntimeServiceError> {
+        if self.campaign.is_some() || self.forge.is_some() || self.has_non_forge_authority() {
+            return Err(RuntimeServiceError::CampaignEnrollmentConflict);
+        }
+        self.campaign = Some(service);
+        Ok(self)
+    }
+
+    /// The enrolled campaign inference service, when this daemon was started
+    /// with one. Absence means every campaign verb must deny.
+    pub fn campaign_inference(&self) -> Option<&crate::CampaignInferenceService> {
+        self.campaign.as_ref()
     }
 
     /// Restrict this facade to one or two operator-approved exact V1 commands.
@@ -581,6 +609,9 @@ impl RuntimeService {
     ) -> Result<Self, RuntimeServiceError> {
         if self.forge.is_some() {
             return Err(RuntimeServiceError::ForgeEnrollmentConflict);
+        }
+        if self.campaign.is_some() {
+            return Err(RuntimeServiceError::CampaignEnrollmentConflict);
         }
         if operations.is_empty() || operations.len() > 2 {
             return Err(RuntimeServiceError::ClosedCommandProfileDenied);
@@ -626,6 +657,9 @@ impl RuntimeService {
         if self.forge.is_some() {
             return Err(RuntimeServiceError::ForgeEnrollmentConflict);
         }
+        if self.campaign.is_some() {
+            return Err(RuntimeServiceError::CampaignEnrollmentConflict);
+        }
         if self
             .closed_commands
             .as_ref()
@@ -639,6 +673,9 @@ impl RuntimeService {
     fn require_open_execution(&self) -> Result<(), RuntimeServiceError> {
         if self.forge.is_some() {
             return Err(RuntimeServiceError::ForgeEnrollmentConflict);
+        }
+        if self.campaign.is_some() {
+            return Err(RuntimeServiceError::CampaignEnrollmentConflict);
         }
         if self.closed_commands.is_some() {
             return Err(RuntimeServiceError::ClosedCommandProfileDenied);

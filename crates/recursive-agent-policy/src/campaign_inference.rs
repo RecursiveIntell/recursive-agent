@@ -1,5 +1,13 @@
 //! Explicit V2 monetary accounting at the enrolled original family. No egress.
 use super::*;
+
+/// Closed result of [`FamilyAuthorityStore::lookup_campaign_inference`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CampaignInferenceLookupV1 {
+    Absent,
+    Mismatch,
+    Found(Box<InferenceSendRecordV1>),
+}
 const SCHEMA_V2: &str = "recursive-agent.campaign-inference-budget/v2";
 pub(super) const STATE_V2: &str = "inference-budget.v2.json";
 
@@ -283,6 +291,59 @@ impl FamilyAuthorityStore {
             self.write_campaign_bank(&state, association, grant)
         })
     }
+    /// Records the single terminal `Unknown` outcome for a dispatch whose
+    /// runtime ticket was lost (crash/restart). Same history lock and
+    /// expiry-tolerant path as settlement. It only fills the empty settlement
+    /// of a record that was dispatched; it never touches `reserved_at` or
+    /// `dispatched_at`, never frees money (every reservation stays fully
+    /// charged), and refuses a record that is unknown, mismatched, not yet
+    /// dispatched, or already settled (even with the same evidence, so a
+    /// second quarantine cannot be mistaken for the first).
+    ///
+    /// Caller contract: the owner cannot see other processes' live tickets.
+    /// The daemon must call this only for records whose ticket does not exist
+    /// in the current process (startup recovery), never from IPC input alone.
+    pub fn quarantine_orphaned_campaign_inference(
+        &self,
+        grants: &NormalChatEgressGrantStore,
+        request: &InferenceSendRequestV1,
+        evidence_digest: ContentDigest,
+    ) -> Result<(), PolicyError> {
+        self.with_campaign_history(grants, |mut state, association, grant| {
+            let record = state
+                .sends
+                .get_mut(&request.permit_id)
+                .ok_or_else(invalid)?;
+            if record.request != *request {
+                return Err(PolicyError::PermitStateConflict);
+            }
+            if record.dispatched_at.is_none() {
+                return Err(invalid());
+            }
+            if record.settlement.is_some() {
+                return Err(PolicyError::PermitStateConflict);
+            }
+            record.settlement = Some(InferenceSettlementV1::Unknown { evidence_digest });
+            self.write_campaign_bank(&state, association, grant)
+        })
+    }
+    /// Dispatched-but-unsettled records, read under the same validated history
+    /// lock. Nonauthorizing; used only by startup recovery, which then calls
+    /// [`Self::quarantine_orphaned_campaign_inference`] for each when no live
+    /// ticket can exist in the process.
+    pub fn orphaned_campaign_dispatches(
+        &self,
+        grants: &NormalChatEgressGrantStore,
+    ) -> Result<Vec<InferenceSendRequestV1>, PolicyError> {
+        self.with_campaign_history(grants, |state, _, _| {
+            Ok(state
+                .sends
+                .values()
+                .filter(|record| record.dispatched_at.is_some() && record.settlement.is_none())
+                .map(|record| record.request.clone())
+                .collect())
+        })
+    }
     /// Exact nonauthorizing readback. Never initializes state or recreates tickets.
     pub fn read_campaign_inference(
         &self,
@@ -295,6 +356,24 @@ impl FamilyAuthorityStore {
                 return Err(PolicyError::PermitStateConflict);
             }
             Ok(record.clone())
+        })
+    }
+    /// Closed, nonauthorizing lookup of one attempt under a single lock, after
+    /// the whole bank history validated. `Absent` means only "no record holds
+    /// this permit"; a different request under the same permit is `Mismatch`.
+    /// Every other failure (I/O, JSON, history, root) is an error, so a
+    /// broken bank can never read as absent.
+    pub fn lookup_campaign_inference(
+        &self,
+        grants: &NormalChatEgressGrantStore,
+        request: &InferenceSendRequestV1,
+    ) -> Result<CampaignInferenceLookupV1, PolicyError> {
+        self.with_campaign_history(grants, |state, _, _| {
+            Ok(match state.sends.get(&request.permit_id) {
+                None => CampaignInferenceLookupV1::Absent,
+                Some(record) if record.request != *request => CampaignInferenceLookupV1::Mismatch,
+                Some(record) => CampaignInferenceLookupV1::Found(Box::new(record.clone())),
+            })
         })
     }
     pub fn campaign_inference_status(

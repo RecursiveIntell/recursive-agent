@@ -238,7 +238,7 @@ impl RuntimeService {
         mut self,
         enrollment: ForgeEnrollmentV1,
     ) -> Result<Self, RuntimeServiceError> {
-        if self.forge.is_some() || self.has_non_forge_authority() {
+        if self.forge.is_some() || self.campaign.is_some() || self.has_non_forge_authority() {
             return Err(RuntimeServiceError::ForgeEnrollmentConflict);
         }
         enrollment.validate(self.dependencies.output_root())?;
@@ -246,7 +246,7 @@ impl RuntimeService {
         Ok(self)
     }
 
-    fn has_non_forge_authority(&self) -> bool {
+    pub(crate) fn has_non_forge_authority(&self) -> bool {
         self.closed_commands.is_some()
             || self.operator_approval_verifier.is_some()
             || self.production_approval_verifier.is_some()
@@ -260,7 +260,7 @@ impl RuntimeService {
             .ok_or(RuntimeServiceError::ForgeDisabled)?;
         // Builders for other authorities are infallible; re-check exclusivity
         // at every Forge use so a later builder cannot widen this root.
-        if self.has_non_forge_authority() {
+        if self.campaign.is_some() || self.has_non_forge_authority() {
             return Err(RuntimeServiceError::ForgeEnrollmentConflict);
         }
         Ok(enrollment)

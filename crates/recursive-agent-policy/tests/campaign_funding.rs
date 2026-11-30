@@ -1828,3 +1828,481 @@ fn bank_v2_real_process_crash_remains_charged() -> TestResult {
     })?;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// P6 slice S1: Anthropic-pinned terms through the unchanged V2 bank, plus
+// orphan quarantine. Additions only; the fixtures above are reused as-is.
+// Owner-level coverage already present (not duplicated): T09 idempotent
+// reserve / exact-request refusal in `bank_v2_reservations_survive_reopen_and_
+// enforce_cumulative_money` and `bank_v2_exact_request_route_terms_and_foreign_
+// root_refuse`; T10 immutable settlement in `bank_v2_dispatch_once_settlement_
+// never_refunds_and_is_immutable`.
+// ---------------------------------------------------------------------------
+const ANTHROPIC_IDS: [&str; 2] = [
+    recursive_agent_policy::ANTHROPIC_HAIKU_5_5_TARIFF_ID,
+    recursive_agent_policy::ANTHROPIC_SONNET_5_5_TARIFF_ID,
+];
+const HAIKU_QUOTE_ND: u64 = 60_000 * 100 + 4_096 * 500;
+
+fn anthropic_terms(
+    max_sends: u64,
+    max_total_nanodollars: u64,
+) -> Result<InferenceBudgetTermsV1, Box<dyn std::error::Error>> {
+    let entry = &recursive_agent_policy::ANTHROPIC_LIST_TARIFF_TABLE_V1[0];
+    Ok(InferenceBudgetTermsV1 {
+        schema: "recursive-agent.inference-budget-terms/v1".into(),
+        provider: entry.provider_identity.to_string(),
+        model: entry.model_ref.to_string(),
+        api_mode: entry.api_mode.to_string(),
+        reasoning_effort: "none".into(),
+        tariff_digest: entry.digest()?,
+        limits: InferenceBudgetLimitsV1 {
+            input_nanodollars_per_token: entry.input_nanodollars_per_token,
+            output_nanodollars_per_token: entry.output_nanodollars_per_token,
+            max_input_tokens_per_send: 60_000,
+            max_output_tokens_per_send: 4_096,
+            max_total_input_tokens: 60_000 * max_sends,
+            max_total_output_tokens: 4_096 * max_sends,
+            max_sends,
+            max_total_nanodollars,
+        },
+    })
+}
+
+/// A real enrolled+rooted+bound bank whose route is the Anthropic terms route.
+/// Admission runs first, exactly as the daemon's startup must.
+fn anthropic_bank(
+    terms: InferenceBudgetTermsV1,
+) -> Result<BankFixture, Box<dyn std::error::Error>> {
+    recursive_agent_policy::admit_anthropic_terms(&terms, &ANTHROPIC_IDS)?;
+    let mut fx = Fixture::new()?;
+    fx.expected.provider_identity = terms.provider.clone();
+    fx.expected.model_ref = terms.model.clone();
+    fx.expected.api_mode = terms.api_mode.clone();
+    fx.expected.reasoning_effort = terms.reasoning_effort.clone();
+    fx.expected.budget_terms_digest = terms.computed_digest()?;
+    fx.expected.max_total_nanodollars = terms.limits.max_total_nanodollars;
+    let mut egress: NormalChatEgressGrantV1 = serde_json::from_value(json!({
+        "schema":"recursive-agent.normal-chat-egress-grant/v1","revision":1,
+        "ares_home_digest":HOME,"mode":"enforce","any_route":false,
+        "routes":[{"provider_identity":terms.provider,"model_ref":terms.model,"api_mode":terms.api_mode}],
+        "caps":{"max_attempts":4,"max_output_tokens":4096,"max_wall_time_ms":1000,"max_request_bytes":60000},
+        "expires_at":now()+TimeDelta::hours(2),"content_retention":"digest_only","policy_digest":HOME
+    }))?;
+    egress.policy_digest = egress.computed_policy_digest()?;
+    fs::write(&fx.normal, serde_json::to_vec(&egress)?)?;
+    fs::set_permissions(&fx.normal, fs::Permissions::from_mode(0o600))?;
+    let authority = fx.store()?.load_from_path(&fx.normal, HOME, now())?;
+    let mut funding: CampaignFundingGrantV1 = serde_json::from_value(json!({
+        "schema":"recursive-agent.campaign-funding-grant/v1",
+        "mission_contract_ref":fx.expected.mission_contract_ref,"mission_contract_digest":MISSION,
+        "kanban_root_task_ref":fx.expected.kanban_root_task_ref,"ares_home_digest":HOME,
+        "egress_policy_digest":authority.grant().policy_digest,
+        "provider_identity":terms.provider,"model_ref":terms.model,"api_mode":terms.api_mode,
+        "reasoning_effort":terms.reasoning_effort,
+        "budget_terms_digest":fx.expected.budget_terms_digest,
+        "max_total_nanodollars":terms.limits.max_total_nanodollars,
+        "not_before":now(),"expires_at":now()+TimeDelta::hours(1),"policy_digest":HOME
+    }))?;
+    funding.policy_digest = funding.computed_policy_digest()?;
+    fx.enroll_raw(&funding, &authority)?;
+    let (root, controlled) = controlled_family(&authority, "conversation:anthropic")?;
+    let store = fx.store()?;
+    let loaded = store.load_campaign_funding_from_path(&fx.path, &authority, &fx.expected, now)?;
+    store.bind_campaign_monetary_root(&loaded, &authority, &terms, &controlled, now)?;
+    let value = BankFixture {
+        fx,
+        authority,
+        terms,
+        root,
+    };
+    value.with_context(|family, context| family.bind_campaign_inference_budget(context, now))?;
+    Ok(value)
+}
+impl Fixture {
+    fn enroll_raw(
+        &self,
+        grant: &CampaignFundingGrantV1,
+        authority: &NormalChatGrantAuthorityV1,
+    ) -> TestResult {
+        self.write(grant)?;
+        self.store()?.initialize_campaign_funding_from_path(
+            &self.path,
+            authority,
+            &self.expected,
+            now,
+        )?;
+        Ok(())
+    }
+}
+fn anthropic_request(
+    terms: &InferenceBudgetTermsV1,
+    mark: char,
+) -> Result<recursive_agent_policy::InferenceSendRequestV1, recursive_agent_policy::PolicyError> {
+    Ok(recursive_agent_policy::InferenceSendRequestV1 {
+        permit_id: recursive_agent_contracts::CurrentPermitId::try_new(format!(
+            "v1:recursive-agent/permit/v1:det:{}",
+            mark.to_string().repeat(64)
+        ))?,
+        request_digest: ContentDigest::compute(mark.to_string().as_bytes()),
+        provider: terms.provider.clone(),
+        model: terms.model.clone(),
+        reasoning_effort: terms.reasoning_effort.clone(),
+    })
+}
+fn bank_bytes(fx: &BankFixture) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    Ok(fs::read(fx.root.path().join("inference-budget.v2.json"))?)
+}
+
+#[test]
+fn anthropic_admitted_terms_use_the_unchanged_bank_and_charge_exactly_the_quote() -> TestResult {
+    let terms = anthropic_terms(4, 4 * HAIKU_QUOTE_ND)?;
+    assert_eq!(HAIKU_QUOTE_ND, 8_048_000);
+    assert_eq!(terms.limits.quote_nanodollars()?, 8_048_000);
+    let fx = anthropic_bank(terms.clone())?;
+    let req = anthropic_request(&terms, 'c')?;
+    let ticket = fx.with_context(|family, ctx| {
+        let record = family.reserve_campaign_inference(ctx, &req, now)?;
+        assert!(record.dispatched_at.is_none());
+        assert_eq!(
+            family
+                .campaign_inference_status(ctx.grants)?
+                .reserved_nanodollars,
+            8_048_000
+        );
+        family.begin_campaign_inference(ctx, &req, now)
+    })?;
+    // Observed usage far below the bound: still charged the full quote.
+    fx.with_context(|family, ctx| {
+        family.settle_campaign_inference(
+            ctx.grants,
+            &ticket,
+            recursive_agent_policy::InferenceSettlementV1::Observed {
+                response_digest: ContentDigest::compute(b"response"),
+                input_tokens: 12,
+                output_tokens: 3,
+            },
+        )?;
+        let status = family.campaign_inference_status(ctx.grants)?;
+        assert_eq!(status.reserved_nanodollars, 8_048_000);
+        assert_eq!(
+            (
+                status.reserved_sends,
+                status.settled_sends,
+                status.unsettled_dispatches
+            ),
+            (1, 1, 0)
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn anthropic_admission_runs_before_enrollment_and_refuses_a_wrong_rate() -> TestResult {
+    let mut terms = anthropic_terms(4, 4 * HAIKU_QUOTE_ND)?;
+    terms.limits.input_nanodollars_per_token = 1;
+    // The unchecked owner would happily bind these; the admission gate refuses.
+    assert!(terms.validate().is_ok());
+    assert!(anthropic_bank(terms).is_err());
+    Ok(())
+}
+
+#[test]
+fn bank_v2_anthropic_exhaustion_refuses_without_touching_disk_per_dimension() -> TestResult {
+    // Money-bound, send-bound and token-bound variants of "N+1 fails".
+    let q = HAIKU_QUOTE_ND;
+    let money = anthropic_terms(10, 3 * q)?;
+    let sends = {
+        let mut t = anthropic_terms(3, 100 * q)?;
+        t.limits.max_total_input_tokens = 60_000 * 100;
+        t.limits.max_total_output_tokens = 4_096 * 100;
+        t
+    };
+    let tokens = {
+        let mut t = anthropic_terms(10, 100 * q)?;
+        t.limits.max_total_input_tokens = 60_000 * 3;
+        t
+    };
+    for (name, terms) in [("money", money), ("sends", sends), ("tokens", tokens)] {
+        let fx = anthropic_bank(terms.clone())?;
+        for mark in ['c', 'd', 'e'] {
+            fx.with_context(|family, ctx| {
+                family.reserve_campaign_inference(ctx, &anthropic_request(&terms, mark)?, now)?;
+                Ok(())
+            })?;
+        }
+        let before = bank_bytes(&fx)?;
+        let denied = anthropic_request(&terms, 'f')?;
+        fx.with_context(|family, ctx| {
+            assert!(
+                matches!(
+                    family.reserve_campaign_inference(ctx, &denied, now),
+                    Err(recursive_agent_policy::PolicyError::BudgetOverrun(_))
+                ),
+                "{name}: N+1 reserve must fail with BudgetOverrun"
+            );
+            assert!(family.begin_campaign_inference(ctx, &denied, now).is_err());
+            assert_eq!(
+                family
+                    .campaign_inference_status(ctx.grants)?
+                    .reserved_nanodollars,
+                3 * q,
+                "{name}"
+            );
+            Ok(())
+        })?;
+        assert_eq!(before, bank_bytes(&fx)?, "{name}: bank bytes changed");
+        // An exact replay of an existing reservation is still idempotent.
+        fx.with_context(|family, ctx| {
+            family.reserve_campaign_inference(ctx, &anthropic_request(&terms, 'c')?, now)?;
+            Ok(())
+        })?;
+        assert_eq!(before, bank_bytes(&fx)?, "{name}: replay changed bank");
+    }
+    Ok(())
+}
+
+#[test]
+fn bank_v2_anthropic_overbound_observed_usage_cannot_settle_but_unknown_can() -> TestResult {
+    let terms = anthropic_terms(4, 4 * HAIKU_QUOTE_ND)?;
+    let fx = anthropic_bank(terms.clone())?;
+    let req = anthropic_request(&terms, 'c')?;
+    let ticket = fx.with_context(|family, ctx| {
+        family.reserve_campaign_inference(ctx, &req, now)?;
+        family.begin_campaign_inference(ctx, &req, now)
+    })?;
+    let before = bank_bytes(&fx)?;
+    fx.with_context(|family, ctx| {
+        for (input_tokens, output_tokens) in [(60_001, 1), (1, 4_097)] {
+            assert!(matches!(
+                family.settle_campaign_inference(
+                    ctx.grants,
+                    &ticket,
+                    recursive_agent_policy::InferenceSettlementV1::Observed {
+                        response_digest: ContentDigest::compute(b"over"),
+                        input_tokens,
+                        output_tokens,
+                    },
+                ),
+                Err(recursive_agent_policy::PolicyError::BudgetOverrun(_))
+            ));
+        }
+        Ok(())
+    })?;
+    assert_eq!(before, bank_bytes(&fx)?);
+    let unknown = recursive_agent_policy::InferenceSettlementV1::Unknown {
+        evidence_digest: ContentDigest::compute(b"over-bound usage"),
+    };
+    fx.with_context(|family, ctx| {
+        family.settle_campaign_inference(ctx.grants, &ticket, unknown.clone())?;
+        family.settle_campaign_inference(ctx.grants, &ticket, unknown.clone())?;
+        assert!(family
+            .settle_campaign_inference(
+                ctx.grants,
+                &ticket,
+                recursive_agent_policy::InferenceSettlementV1::Observed {
+                    response_digest: ContentDigest::compute(b"late"),
+                    input_tokens: 1,
+                    output_tokens: 1,
+                },
+            )
+            .is_err());
+        let status = family.campaign_inference_status(ctx.grants)?;
+        assert_eq!(
+            (status.unknown_sends, status.reserved_nanodollars),
+            (1, 8_048_000)
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn bank_v2_orphan_quarantine_records_one_unknown_and_never_frees_money() -> TestResult {
+    let terms = anthropic_terms(4, 4 * HAIKU_QUOTE_ND)?;
+    let fx = anthropic_bank(terms.clone())?;
+    let req = anthropic_request(&terms, 'c')?;
+    let evidence = ContentDigest::compute(b"orphaned dispatch, daemon epoch 2");
+    // Crash simulation: the runtime-only ticket is dropped without settling.
+    fx.with_context(|family, ctx| {
+        family.reserve_campaign_inference(ctx, &req, now)?;
+        let ticket = family.begin_campaign_inference(ctx, &req, now)?;
+        drop(ticket);
+        Ok(())
+    })?;
+    let before_bytes = bank_bytes(&fx)?;
+    // Reopen: everything below uses freshly opened stores.
+    let (reserved_at, dispatched_at) = fx.with_context(|family, ctx| {
+        let record = family.read_campaign_inference(ctx.grants, &req)?;
+        assert!(record.settlement.is_none());
+        let status = family.campaign_inference_status(ctx.grants)?;
+        assert_eq!((status.unsettled_dispatches, status.unknown_sends), (1, 0));
+        Ok((record.reserved_at, record.dispatched_at))
+    })?;
+    assert!(dispatched_at.is_some());
+    fx.with_context(|family, ctx| {
+        family.quarantine_orphaned_campaign_inference(ctx.grants, &req, evidence.clone())
+    })?;
+    fx.with_context(|family, ctx| {
+        let record = family.read_campaign_inference(ctx.grants, &req)?;
+        assert_eq!(
+            record.settlement,
+            Some(recursive_agent_policy::InferenceSettlementV1::Unknown {
+                evidence_digest: evidence.clone()
+            })
+        );
+        assert_eq!(
+            (record.reserved_at, record.dispatched_at),
+            (reserved_at, dispatched_at)
+        );
+        let status = family.campaign_inference_status(ctx.grants)?;
+        assert_eq!(
+            (
+                status.unsettled_dispatches,
+                status.unknown_sends,
+                status.settled_sends,
+                status.reserved_sends,
+                status.reserved_nanodollars
+            ),
+            (0, 1, 0, 1, 8_048_000)
+        );
+        // Still no second send for this identity, and no second terminal write.
+        assert!(family.begin_campaign_inference(ctx, &req, now).is_err());
+        assert!(family
+            .quarantine_orphaned_campaign_inference(ctx.grants, &req, evidence.clone())
+            .is_err());
+        assert!(family
+            .quarantine_orphaned_campaign_inference(
+                ctx.grants,
+                &req,
+                ContentDigest::compute(b"different evidence")
+            )
+            .is_err());
+        Ok(())
+    })?;
+    // Only the one settlement field differs from the pre-quarantine bytes.
+    let mut expected: serde_json::Value = serde_json::from_slice(&before_bytes)?;
+    expected["sends"][req.permit_id.as_str()]["settlement"] =
+        json!({"outcome":"unknown","evidence_digest":evidence});
+    let after: serde_json::Value = serde_json::from_slice(&bank_bytes(&fx)?)?;
+    assert_eq!(after, expected);
+    // The money stays charged for the bank's remaining capacity too.
+    fx.with_context(|family, ctx| {
+        for mark in ['d', 'e', 'f'] {
+            family.reserve_campaign_inference(ctx, &anthropic_request(&terms, mark)?, now)?;
+        }
+        assert!(family
+            .reserve_campaign_inference(ctx, &anthropic_request(&terms, '1')?, now)
+            .is_err());
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn bank_v2_orphan_quarantine_refuses_undispatched_settled_unknown_and_mismatched() -> TestResult {
+    let terms = anthropic_terms(4, 4 * HAIKU_QUOTE_ND)?;
+    let fx = anthropic_bank(terms.clone())?;
+    let evidence = ContentDigest::compute(b"evidence");
+    let reserved_only = anthropic_request(&terms, 'c')?;
+    let settled = anthropic_request(&terms, 'd')?;
+    let absent = anthropic_request(&terms, 'e')?;
+    let orphan = anthropic_request(&terms, 'f')?;
+    fx.with_context(|family, ctx| {
+        // Dispatched, never settled, ticket lost: the only legitimate target.
+        family.reserve_campaign_inference(ctx, &orphan, now)?;
+        drop(family.begin_campaign_inference(ctx, &orphan, now)?);
+        Ok(())
+    })?;
+    let ticket = fx.with_context(|family, ctx| {
+        family.reserve_campaign_inference(ctx, &reserved_only, now)?;
+        family.reserve_campaign_inference(ctx, &settled, now)?;
+        family.begin_campaign_inference(ctx, &settled, now)
+    })?;
+    fx.with_context(|family, ctx| {
+        family.settle_campaign_inference(
+            ctx.grants,
+            &ticket,
+            recursive_agent_policy::InferenceSettlementV1::Observed {
+                response_digest: ContentDigest::compute(b"done"),
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+        )
+    })?;
+    let before = bank_bytes(&fx)?;
+    fx.with_context(|family, ctx| {
+        // Not dispatched: there is no orphan, and a settlement without a
+        // dispatch would be an invalid record.
+        assert!(family
+            .quarantine_orphaned_campaign_inference(ctx.grants, &reserved_only, evidence.clone())
+            .is_err());
+        // Already settled by the live owner: the outcome stays immutable.
+        assert!(family
+            .quarantine_orphaned_campaign_inference(ctx.grants, &settled, evidence.clone())
+            .is_err());
+        // Unknown identity.
+        assert!(family
+            .quarantine_orphaned_campaign_inference(ctx.grants, &absent, evidence.clone())
+            .is_err());
+        // Same permit id, different request digest.
+        let mut wrong = settled.clone();
+        wrong.request_digest = ContentDigest::compute(b"changed");
+        assert!(family
+            .quarantine_orphaned_campaign_inference(ctx.grants, &wrong, evidence.clone())
+            .is_err());
+        // Same permit id, different request digest, on a genuine orphan: the
+        // exact-request check alone must refuse (dispatched, unsettled).
+        let mut wrong = orphan.clone();
+        wrong.request_digest = ContentDigest::compute(b"changed");
+        assert!(matches!(
+            family.quarantine_orphaned_campaign_inference(ctx.grants, &wrong, evidence.clone()),
+            Err(recursive_agent_policy::PolicyError::PermitStateConflict)
+        ));
+        Ok(())
+    })?;
+    assert_eq!(before, bank_bytes(&fx)?);
+    // The exact request is still quarantinable afterwards.
+    fx.with_context(|family, ctx| {
+        family.quarantine_orphaned_campaign_inference(ctx.grants, &orphan, evidence.clone())
+    })?;
+    // The reserved-only record can still be begun afterwards: nothing consumed.
+    fx.with_context(|family, ctx| {
+        drop(family.begin_campaign_inference(ctx, &reserved_only, now)?);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn bank_v2_orphan_quarantine_is_possible_after_funding_expiry_and_foreign_bank_refuses(
+) -> TestResult {
+    let terms = anthropic_terms(4, 4 * HAIKU_QUOTE_ND)?;
+    let fx = anthropic_bank(terms.clone())?;
+    let req = anthropic_request(&terms, 'c')?;
+    fx.with_context(|family, ctx| {
+        family.reserve_campaign_inference(ctx, &req, now)?;
+        drop(family.begin_campaign_inference(ctx, &req, now)?);
+        Ok(())
+    })?;
+    let other = anthropic_bank(terms.clone())?;
+    let evidence = ContentDigest::compute(b"evidence");
+    other.with_context(|family, ctx| {
+        // A different campaign's store has no such record.
+        assert!(family
+            .quarantine_orphaned_campaign_inference(ctx.grants, &req, evidence.clone())
+            .is_err());
+        Ok(())
+    })?;
+    // History path: no clock/funding-currency requirement, like settlement.
+    let grants = fx.fx.store()?;
+    let association = grants.read_campaign_monetary_root()?;
+    let family = recursive_agent_policy::FamilyAuthorityStore::require_existing_from_dir_fd(
+        &File::open(fx.root.path())?,
+        association.root.family_grant,
+    )?;
+    family.quarantine_orphaned_campaign_inference(&grants, &req, evidence)?;
+    assert_eq!(family.campaign_inference_status(&grants)?.unknown_sends, 1);
+    Ok(())
+}

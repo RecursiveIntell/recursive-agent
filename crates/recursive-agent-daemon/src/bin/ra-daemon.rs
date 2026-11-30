@@ -30,12 +30,15 @@ use recursive_agent_contracts::{
 use recursive_agent_daemon::repo_audit::AuditLimits;
 use recursive_agent_daemon::{bind_private_socket, serve};
 use recursive_agent_policy::{
-    ForgeApprovalVerifierV1, ForgeEnrollmentEffectV1, ProductionApprovalVerifierV1,
+    admit_anthropic_terms, CampaignFundingExpectationV1, FamilyAuthorityStore,
+    ForgeApprovalVerifierV1, ForgeEnrollmentEffectV1, InferenceBudgetTermsV1,
+    NormalChatEgressGrantStore, ProductionApprovalVerifierV1,
 };
 use recursive_agent_runner::{
-    Clock, ForgeEnrollmentV1, RuntimeDependencies, RuntimeLedgerDependencyV1,
-    RuntimePolicyDependencyV1, RuntimeProviderDependencyV1, RuntimeSandboxDependencyV1,
-    RuntimeService, RuntimeStoreDependencyV1,
+    CampaignInferenceEnrollmentV1, CampaignInferenceService, Clock, ForgeEnrollmentV1,
+    RuntimeDependencies, RuntimeLedgerDependencyV1, RuntimePolicyDependencyV1,
+    RuntimeProviderDependencyV1, RuntimeSandboxDependencyV1, RuntimeService,
+    RuntimeStoreDependencyV1,
 };
 
 #[derive(Parser, Debug)]
@@ -83,6 +86,18 @@ enum Cmd {
         /// --max-concurrent 1.
         #[arg(long)]
         forge_enrollment_file: Option<PathBuf>,
+        /// Strictly owned mode-0600, single-link JSON naming an EXISTING
+        /// campaign inference enrollment (funding grant, bound terms, family
+        /// root). Nothing is enrolled, bound or initialized by this flag;
+        /// every owner check runs afresh. Dedicated monetary root:
+        /// incompatible with every other enrollment and requires
+        /// --max-concurrent 1 and at least one --admitted-tariff-id.
+        #[arg(long, requires = "admitted_tariff_id")]
+        campaign_inference_context: Option<PathBuf>,
+        /// Tariff id the operator admits for this start (repeatable). The
+        /// bound terms must carry exactly an admitted pinned tariff entry.
+        #[arg(long, requires = "campaign_inference_context")]
+        admitted_tariff_id: Vec<String>,
     },
     /// Permanently fence a native external namespace and print its enrollment
     /// challenge. Does not enroll a controller or authorize any effect.
@@ -269,6 +284,107 @@ const PRODUCTION_VERIFIER_ENROLLMENT_SCHEMA: &str =
 const MAX_PRODUCTION_VERIFIER_ENROLLMENT_BYTES: u64 = 8 * 1024;
 const FORGE_ENROLLMENT_SCHEMA: &str = "recursive-agent.forge-enrollment/v1";
 const MAX_FORGE_ENROLLMENT_BYTES: u64 = 16 * 1024;
+const CAMPAIGN_CONTEXT_SCHEMA: &str = "recursive-agent.campaign-inference-context/v1";
+const MAX_CAMPAIGN_CONTEXT_BYTES: u64 = 64 * 1024;
+
+/// Pointers to an EXISTING, already enrolled and bound campaign. Reading it
+/// grants nothing: every owner re-validates funding, root, terms and bank.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CampaignInferenceContextFileV1 {
+    schema: String,
+    /// Normal-chat egress/funding authority directory (owner-private).
+    authority_dir: PathBuf,
+    normal_chat_grant_file: PathBuf,
+    ares_home_digest: String,
+    funding_file: PathBuf,
+    mission_contract_ref: String,
+    kanban_root_task_ref: String,
+    /// The exact bound monetary terms (re-admitted against the pinned table).
+    terms: InferenceBudgetTermsV1,
+    /// Family authority directory holding the bound campaign bank.
+    family_dir: PathBuf,
+    route_id: String,
+    /// 64-hex digest of the Ares build identity this daemon fences on.
+    software_generation: String,
+    send_timeout_ms: u64,
+}
+
+/// Load and fully admit the campaign context, then recover crash-orphaned
+/// dispatches. Returns only after startup recovery; any failure refuses start.
+fn load_campaign_inference(
+    path: &std::path::Path,
+    admitted_tariff_ids: &[String],
+) -> Result<CampaignInferenceService, Box<dyn std::error::Error>> {
+    if admitted_tariff_ids.is_empty() {
+        return Err("campaign inference context requires an admitted tariff id".into());
+    }
+    let bytes = load_bounded_enrollment(
+        path,
+        EnrollmentPolicy {
+            max_bytes: MAX_CAMPAIGN_CONTEXT_BYTES,
+            exact_0600: true,
+            single_link: true,
+        },
+    )?;
+    let value = recursive_agent_contracts::parse_strict_json_value(&bytes)
+        .map_err(|_| "campaign inference context is not strict JSON")?;
+    let record: CampaignInferenceContextFileV1 = serde_json::from_value(value)?;
+    if record.schema != CAMPAIGN_CONTEXT_SCHEMA {
+        return Err("unsupported campaign inference context schema".into());
+    }
+    // Tariff admission first: nothing is opened for a refused tariff.
+    let admitted: Vec<&str> = admitted_tariff_ids.iter().map(String::as_str).collect();
+    admit_anthropic_terms(&record.terms, &admitted)?;
+
+    let clock = Arc::new(SystemClockAdapter);
+    let now = || clock.now();
+    let grants = NormalChatEgressGrantStore::from_dir_fd(&fs::File::open(&record.authority_dir)?)?;
+    let authority = grants.load_from_path(
+        &record.normal_chat_grant_file,
+        &record.ares_home_digest,
+        chrono::Utc::now(),
+    )?;
+    let expected = CampaignFundingExpectationV1 {
+        mission_contract_ref: record.mission_contract_ref.clone(),
+        kanban_root_task_ref: record.kanban_root_task_ref.clone(),
+        ares_home_digest: record.ares_home_digest.clone(),
+        provider_identity: record.terms.provider.clone(),
+        model_ref: record.terms.model.clone(),
+        api_mode: record.terms.api_mode.clone(),
+        reasoning_effort: record.terms.reasoning_effort.clone(),
+        budget_terms_digest: record.terms.computed_digest()?,
+        max_total_nanodollars: record.terms.limits.max_total_nanodollars,
+    };
+    let funding =
+        grants.load_campaign_funding_from_path(&record.funding_file, &authority, &expected, now)?;
+    let association = grants.read_campaign_monetary_root()?;
+    let family = FamilyAuthorityStore::require_existing_from_dir_fd(
+        &fs::File::open(&record.family_dir)?,
+        association.root.family_grant,
+    )?;
+    let software_generation = ContentDigest::from_hex(record.software_generation)
+        .map_err(|_| "software generation must be a 64-hex digest")?;
+    // Runs the terms/bank checks and the startup orphan quarantine.
+    let service = CampaignInferenceService::start(
+        CampaignInferenceEnrollmentV1 {
+            grants,
+            funding,
+            authority,
+            terms: record.terms,
+            family,
+            route_id: record.route_id,
+            software_generation,
+            send_timeout_ms: record.send_timeout_ms,
+        },
+        clock,
+    )?;
+    eprintln!(
+        "ra-daemon: campaign inference recovery quarantined {} orphaned dispatch(es)",
+        service.startup_quarantined()
+    );
+    Ok(service)
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -632,7 +748,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             production_write_root,
             context_authority_file,
             forge_enrollment_file,
+            campaign_inference_context,
+            admitted_tariff_id,
         } => {
+            // The campaign monetary root is dedicated, like Forge. Refuse on
+            // flag presence before anything is parsed or opened.
+            if campaign_inference_context.is_some()
+                && (audit_root.is_some()
+                    || production_verifier_file.is_some()
+                    || production_write_root.is_some()
+                    || context_authority_file.is_some()
+                    || forge_enrollment_file.is_some()
+                    || closed_commands_file.is_some()
+                    || max_concurrent != 1)
+            {
+                return Err(
+                    "campaign inference context requires one connection and no other enrollment"
+                        .into(),
+                );
+            }
             if closed_commands_file.is_some()
                 && (audit_root.is_some()
                     || production_verifier_file.is_some()
@@ -660,6 +794,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .into(),
                 );
             }
+            // Admit and recover the campaign before any run root or socket
+            // exists, so a refused or unrecoverable context leaves no trace.
+            let campaign = campaign_inference_context
+                .as_deref()
+                .map(|path| load_campaign_inference(path, &admitted_tariff_id))
+                .transpose()?;
             let closed_commands = closed_commands_file
                 .as_deref()
                 .map(load_closed_commands)
@@ -700,6 +840,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             if let Some(path) = context_authority_file {
                 runtime = runtime.with_context_authority(&load_context_authority(&path)?)?;
+            }
+            if let Some(service) = campaign {
+                runtime = runtime.with_campaign_inference(service)?;
             }
             // The socket parent is the directory containing the socket path.
             // Expand the documented `~/` default here; a literal `~` would
