@@ -85,6 +85,52 @@ fn frame_request(
     Ok(serde_json::from_slice(&response)?)
 }
 
+/// The daemon's typed answer to a connection it cannot admit.
+const CAPACITY_DENIAL: &str = "daemon at capacity";
+
+/// Send one raw frame on a fresh connection and return the daemon's reply, or
+/// `None` when the daemon closes the connection without replying.
+///
+/// With `--max-concurrent 1` the daemon frees a connection slot only after the
+/// previous connection's handler thread exits, which can trail the client's
+/// `drop`. A connection that arrives first is answered with the typed
+/// `daemon at capacity` frame and closed; depending on timing the client's own
+/// write then fails with a broken pipe. That reply is not an outcome of the
+/// frame under test, so only that exact reply triggers a reconnect. Every
+/// other reply is returned to the caller unchanged.
+fn send_on_fresh_connection(
+    socket: &std::path::Path,
+    frame_bytes: &[u8],
+) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    for _ in 0..100 {
+        let mut stream = UnixStream::connect(socket)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let written = stream
+            .write_all(&u32::try_from(frame_bytes.len())?.to_be_bytes())
+            .and_then(|()| stream.write_all(frame_bytes));
+        let mut prefix = [0_u8; 4];
+        let reply = match stream.read_exact(&mut prefix) {
+            Err(_) => None,
+            Ok(()) => {
+                let mut body = vec![0_u8; usize::try_from(u32::from_be_bytes(prefix))?];
+                stream.read_exact(&mut body)?;
+                Some(body)
+            }
+        };
+        let at_capacity = reply.as_deref().is_some_and(|body| {
+            serde_json::from_slice::<Value>(body)
+                .is_ok_and(|value| value["error"] == CAPACITY_DENIAL)
+        });
+        if at_capacity {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        written?;
+        return Ok(reply);
+    }
+    Err("daemon never admitted a fresh connection".into())
+}
+
 /// Run a daemon start that is expected to be refused, with a hard bound. If a
 /// regression lets the daemon start and serve, this kills it and returns a
 /// *successful* status, so the caller's `!status.success()` assertion fails
@@ -551,8 +597,6 @@ fn forge_ipc_refuses_wrong_key_changed_request_and_unknown_fields(
 
         // Unknown field inside a Forge frame: the closed decoder refuses the
         // frame and the connection closes without a response or dispatch.
-        let mut stream = UnixStream::connect(&socket)?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         let bytes = serde_json::to_vec(&json!({
             "schema": "recursive-agent.ipc/request/v1",
             "protocol_version": 1,
@@ -561,12 +605,11 @@ fn forge_ipc_refuses_wrong_key_changed_request_and_unknown_fields(
                         "request": serde_json::to_value(&request)?,
                         "smuggled": true}
         }))?;
-        stream.write_all(&u32::try_from(bytes.len())?.to_be_bytes())?;
-        stream.write_all(&bytes)?;
-        let mut prefix = [0_u8; 4];
+        let reply = send_on_fresh_connection(&socket, &bytes)?;
         assert!(
-            stream.read_exact(&mut prefix).is_err(),
-            "unknown-field frame received a response"
+            reply.is_none(),
+            "unknown-field frame received a response: {:?}",
+            reply.map(|body| String::from_utf8_lossy(&body).into_owned())
         );
         assert!(!dir.path().join("scratch/launch-marker").exists());
         Ok(())
