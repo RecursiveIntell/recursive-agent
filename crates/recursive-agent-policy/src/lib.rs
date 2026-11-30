@@ -2149,7 +2149,9 @@ fn validate_normal_chat_permit_binding(
     Ok(())
 }
 
-fn looks_like_credential_material(value: &str) -> bool {
+/// The owner's single credential-shape screen for route and identity strings.
+/// Exported so daemon wire fields use this predicate instead of a copy.
+pub fn looks_like_credential_material(value: &str) -> bool {
     let normalized = value.to_ascii_lowercase();
     value.contains('@')
         || value.contains('?')

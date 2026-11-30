@@ -319,6 +319,23 @@ impl FamilyAuthorityStore {
             self.write_campaign_bank(&state, association, grant)
         })
     }
+    /// Dispatched-but-unsettled records, read under the same validated history
+    /// lock. Nonauthorizing; used only by startup recovery, which then calls
+    /// [`Self::quarantine_orphaned_campaign_inference`] for each when no live
+    /// ticket can exist in the process.
+    pub fn orphaned_campaign_dispatches(
+        &self,
+        grants: &NormalChatEgressGrantStore,
+    ) -> Result<Vec<InferenceSendRequestV1>, PolicyError> {
+        self.with_campaign_history(grants, |state, _, _| {
+            Ok(state
+                .sends
+                .values()
+                .filter(|record| record.dispatched_at.is_some() && record.settlement.is_none())
+                .map(|record| record.request.clone())
+                .collect())
+        })
+    }
     /// Exact nonauthorizing readback. Never initializes state or recreates tickets.
     pub fn read_campaign_inference(
         &self,

@@ -1,6 +1,7 @@
 //! Receipt-bearing, fail-fast runner for recorded-evidence execution.
 
 mod autonomous;
+mod campaign_inference_service;
 mod deps;
 mod error;
 mod forge_staging;
@@ -19,6 +20,12 @@ pub use autonomous::{
     AutonomousError, AutonomousExecutor, AutonomousIntentV1, AutonomousPlanV1, AutonomousPlanner,
     AutonomousReceiptV1, AutonomousResultV1, AutonomousRunner, AutonomousTranscript,
     JsonAutonomousPlanner, ModelAutonomousPlanner, ProviderEgressAuthorizer,
+};
+pub use campaign_inference_service::{
+    CampaignInferenceDenialV1, CampaignInferenceEnrollmentV1, CampaignInferenceService,
+    InferenceAttemptStateV1, InferenceBegunV1, InferenceBindsV1, InferenceReadV1,
+    InferenceReserveInputV1, InferenceReservedV1, InferenceSettleInputV1, InferenceSettledV1,
+    TransportLeaseV1, CAMPAIGN_ROUTE_ID_V1, MAX_SEND_TIMEOUT_MS, TRANSPORT_LEASE_SCHEMA_V1,
 };
 pub use deps::{
     ActiveLeafConfigV1, RuntimeDependencies, RuntimeDependenciesBuilder, RuntimeLedgerDependencyV1,
