@@ -409,8 +409,38 @@ impl Daemon {
     /// Start with the campaign context and wait until it serves.
     pub fn start(context: Option<&Path>, tariff_ids: &[&str]) -> Result<Self, Boxed> {
         let dir = secure_dir()?;
+        let (child, stderr) = Self::spawn_in(dir.path(), context, tariff_ids)?;
+        let socket = dir.path().join("ra.sock");
+        let mut daemon = Self {
+            child,
+            socket,
+            stderr,
+            dir,
+            counter: Mutex::new(0),
+        };
+        daemon.wait_ready()?;
+        Ok(daemon)
+    }
+
+    /// Replace the (already stopped) process with a fresh one over the SAME
+    /// private directory, so the successor meets the stale socket path a
+    /// crashed daemon leaves behind.
+    pub fn respawn(&mut self, context: Option<&Path>, tariff_ids: &[&str]) -> TestResult {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let (child, stderr) = Self::spawn_in(self.dir.path(), context, tariff_ids)?;
+        self.child = child;
+        self.stderr = stderr;
+        self.wait_ready()
+    }
+
+    fn spawn_in(
+        dir: &Path,
+        context: Option<&Path>,
+        tariff_ids: &[&str],
+    ) -> Result<(Child, Arc<Mutex<String>>), Boxed> {
         let extra: &[&str] = &["--max-concurrent", "1"];
-        let mut child = daemon_command(dir.path(), context, tariff_ids, extra).spawn()?;
+        let mut child = daemon_command(dir, context, tariff_ids, extra).spawn()?;
         let stderr = Arc::new(Mutex::new(String::new()));
         if let Some(mut pipe) = child.stderr.take() {
             let sink = Arc::clone(&stderr);
@@ -426,16 +456,7 @@ impl Daemon {
                 }
             });
         }
-        let socket = dir.path().join("ra.sock");
-        let mut daemon = Self {
-            child,
-            socket,
-            stderr,
-            dir,
-            counter: Mutex::new(0),
-        };
-        daemon.wait_ready()?;
-        Ok(daemon)
+        Ok((child, stderr))
     }
 
     /// Restart over the same campaign (a new process, a new empty lease table).
