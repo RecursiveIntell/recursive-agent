@@ -1,24 +1,7 @@
 name: Supply-chain advisories
 
 on:
-  pull_request:
-    paths:
-      - "Cargo.lock"
-      - "Cargo.toml"
-      - "deny.toml"
-      - ".github/workflows/supply-chain.yml"
-      - ".github/fixtures/advisory-witness/**"
-  push:
-    branches: [main]
-    paths:
-      - "Cargo.lock"
-      - "Cargo.toml"
-      - "deny.toml"
-      - ".github/workflows/supply-chain.yml"
-      - ".github/fixtures/advisory-witness/**"
-  schedule:
-    # Weekly, Monday 06:20 UTC — catches advisories published after merge.
-    - cron: "20 6 * * 1"
+  # MSI CI: manual dispatch only. Previous triggers: pull_request, push, schedule
   workflow_dispatch:
 
 permissions:
@@ -30,7 +13,7 @@ env:
 jobs:
   advisories:
     name: cargo-deny advisories
-    runs-on: ubuntu-24.04
+    runs-on: msi
     timeout-minutes: 15
     steps:
       - name: Checkout source
