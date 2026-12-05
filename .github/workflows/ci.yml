@@ -1,7 +1,9 @@
 name: Recursive Agent paired-root CI
 
 on:
-  # MSI CI: manual dispatch only. Previous triggers: pull_request, push
+  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -21,7 +23,7 @@ env:
 jobs:
   paired-root:
     name: Paired root
-    runs-on: msi
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - name: Checkout recursive-agent source
@@ -174,7 +176,7 @@ jobs:
     name: All required checks pass
     needs: paired-root
     if: always()
-    runs-on: msi
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require the paired-root gate
