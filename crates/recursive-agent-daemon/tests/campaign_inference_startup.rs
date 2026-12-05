@@ -89,6 +89,33 @@ fn startup_refuses_non_admitted_tariff_id() -> TestResult {
 }
 
 #[test]
+fn startup_checks_route_before_opening_campaign_authority() -> TestResult {
+    let campaign = Campaign::new(4)?;
+    let ids = [ANTHROPIC_HAIKU_5_5_TARIFF_ID];
+    let extra = ["--max-concurrent", "1"];
+    for (route, diagnostic) in [
+        (
+            "openai-codex-business-responses-v1 ",
+            "route id is not the enumerated campaign route",
+        ),
+        (
+            "local-ollama-compute-v1",
+            "the local-compute route admits no monetary terms",
+        ),
+        ("anthropic-oauth-messages-v1", "No such file"),
+    ] {
+        let variant = campaign.rewrite_context(|v| {
+            v["route_id"] = json!(route);
+            // Keep real Haiku terms and allowlist. Neither authorizes another route.
+            v["authority_dir"] = json!(campaign.dir.path().join("absent-authority"));
+        })?;
+        assert_refused(campaign.dir.path(), &variant, &ids, &extra, diagnostic)?;
+    }
+    assert_eq!(campaign.status()?.reserved_sends, 0);
+    Ok(())
+}
+
+#[test]
 fn startup_refuses_terms_that_fail_admission() -> TestResult {
     let campaign = Campaign::new(4)?;
     let ids = [ANTHROPIC_HAIKU_5_5_TARIFF_ID];

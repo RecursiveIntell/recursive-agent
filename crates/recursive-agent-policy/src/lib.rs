@@ -1,6 +1,8 @@
 //! Static allowlist and durable, single-use capability leases.
 
 mod anthropic_tariff;
+mod campaign_route;
+mod compute_terms;
 mod context_authority;
 mod forge_approval;
 use forge_approval::ForgeIssuance;
@@ -23,6 +25,15 @@ mod normal_chat_settlement_v2;
 mod normal_chat_terminal_metadata_v2;
 mod strict_permit_state;
 pub use anthropic_tariff::*;
+pub use campaign_route::{
+    CampaignRouteV1, ANTHROPIC_CAMPAIGN_ROUTE_ID_V1, LOCAL_COMPUTE_CAMPAIGN_ROUTE_ID_V1,
+};
+pub use compute_terms::{
+    ComputeBudgetBank, ComputeBudgetGrantV1, ComputeBudgetStatusV1, ComputeBudgetTermsV1,
+    ComputeCampaignContextV1, ComputeCampaignV1, ComputeSendPhaseV1, ComputeSendRecordV1,
+    ComputeSendRequestV1, ComputeSettlementV1, COMPUTE_CAMPAIGN_CONTEXT_SCHEMA_V1,
+    COMPUTE_TERMS_SCHEMA_V1, LOCAL_OLLAMA_PROVIDER_V1,
+};
 pub use context_authority::*;
 pub use normal_chat_attempt_v2::*;
 pub use normal_chat_egress::*;
