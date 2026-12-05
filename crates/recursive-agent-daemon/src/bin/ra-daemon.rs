@@ -30,9 +30,9 @@ use recursive_agent_contracts::{
 use recursive_agent_daemon::repo_audit::AuditLimits;
 use recursive_agent_daemon::{bind_private_socket, serve};
 use recursive_agent_policy::{
-    admit_anthropic_terms, CampaignFundingExpectationV1, FamilyAuthorityStore,
-    ForgeApprovalVerifierV1, ForgeEnrollmentEffectV1, InferenceBudgetTermsV1,
-    NormalChatEgressGrantStore, ProductionApprovalVerifierV1,
+    CampaignFundingExpectationV1, CampaignRouteV1, FamilyAuthorityStore, ForgeApprovalVerifierV1,
+    ForgeEnrollmentEffectV1, InferenceBudgetTermsV1, NormalChatEgressGrantStore,
+    ProductionApprovalVerifierV1,
 };
 use recursive_agent_runner::{
     CampaignInferenceEnrollmentV1, CampaignInferenceService, Clock, ForgeEnrollmentV1,
@@ -333,9 +333,11 @@ fn load_campaign_inference(
     if record.schema != CAMPAIGN_CONTEXT_SCHEMA {
         return Err("unsupported campaign inference context schema".into());
     }
-    // Tariff admission first: nothing is opened for a refused tariff.
+    // Select the exact route and apply its terms policy before opening any
+    // authority or bank. Setup for one route cannot admit another.
+    let route = CampaignRouteV1::select(&record.route_id)?;
     let admitted: Vec<&str> = admitted_tariff_ids.iter().map(String::as_str).collect();
-    admit_anthropic_terms(&record.terms, &admitted)?;
+    route.admit_monetary_terms(&record.terms, &admitted)?;
 
     let clock = Arc::new(SystemClockAdapter);
     let now = || clock.now();

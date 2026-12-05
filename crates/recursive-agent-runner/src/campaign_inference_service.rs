@@ -29,15 +29,15 @@ use recursive_agent_contracts::{
 };
 use recursive_agent_policy::{
     looks_like_credential_material, CampaignFundingAuthorityV1, CampaignInferenceContextV2,
-    CampaignInferenceLookupV1, CampaignInferenceTicketV2, FamilyAuthorityStore,
+    CampaignInferenceLookupV1, CampaignInferenceTicketV2, CampaignRouteV1, FamilyAuthorityStore,
     InferenceBudgetTermsV1, InferenceSendRecordV1, InferenceSendRequestV1, InferenceSettlementV1,
     NormalChatEgressGrantStore, NormalChatGrantAuthorityV1, PolicyError,
 };
 
 use crate::Clock;
 
-/// The one enumerated route id admitted by the first campaign.
-pub const CAMPAIGN_ROUTE_ID_V1: &str = "anthropic-oauth-messages-v1";
+/// Historical route id for the first campaign.
+pub use recursive_agent_policy::ANTHROPIC_CAMPAIGN_ROUTE_ID_V1 as CAMPAIGN_ROUTE_ID_V1;
 /// Closed transport-lease schema identifier (matches the Ares lease parser).
 pub const TRANSPORT_LEASE_SCHEMA_V1: &str = "ares.transport-lease/v1";
 /// Upper bound on the configured per-send wall-clock window.
@@ -349,8 +349,13 @@ impl CampaignInferenceService {
             send_timeout_ms,
         } = enrollment;
         let invalid = |what: &str| PolicyError::InvalidLease(format!("campaign context: {what}"));
-        if route_id != CAMPAIGN_ROUTE_ID_V1 {
-            return Err(invalid("route id is not the enumerated campaign route"));
+        // This service carries MONETARY terms only. A compute route id
+        // selects a different owner (ComputeBudgetBank); it opens nothing here.
+        if !matches!(
+            CampaignRouteV1::select(&route_id)?,
+            CampaignRouteV1::AnthropicOAuthMessages
+        ) {
+            return Err(invalid("route does not carry monetary campaign terms"));
         }
         if send_timeout_ms == 0 || send_timeout_ms > MAX_SEND_TIMEOUT_MS {
             return Err(invalid("send timeout is outside its bound"));
