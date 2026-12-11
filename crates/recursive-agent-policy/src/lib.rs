@@ -1,5 +1,7 @@
 //! Static allowlist and durable, single-use capability leases.
 
+mod allowance_bank;
+mod allowance_terms;
 mod anthropic_tariff;
 mod campaign_route;
 mod compute_terms;
@@ -24,9 +26,19 @@ mod normal_chat_session_control;
 mod normal_chat_settlement_v2;
 mod normal_chat_terminal_metadata_v2;
 mod strict_permit_state;
+pub use allowance_bank::{
+    allowance_bank_status_readonly, AllowanceBudgetBank, AllowanceBudgetStatusV1,
+    AllowanceCampaignContextV1, AllowanceSendRecordV1, AllowanceSendRequestV1,
+    AllowanceSettlementV1, MAX_ALLOWANCE_SEND_TIMEOUT_MS,
+};
+pub use allowance_terms::{
+    allowance_terms_digest, AllowanceBudgetTermsV1, ALLOWANCE_CAMPAIGN_CONTEXT_SCHEMA_V1,
+    ALLOWANCE_TERMS_SCHEMA_V1,
+};
 pub use anthropic_tariff::*;
 pub use campaign_route::{
     CampaignRouteV1, ANTHROPIC_CAMPAIGN_ROUTE_ID_V1, LOCAL_COMPUTE_CAMPAIGN_ROUTE_ID_V1,
+    OPENAI_CODEX_BUSINESS_OAUTH_ROUTE_ID_V1,
 };
 pub use compute_terms::{
     ComputeBudgetBank, ComputeBudgetGrantV1, ComputeBudgetStatusV1, ComputeBudgetTermsV1,

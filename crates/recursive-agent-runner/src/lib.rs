@@ -1,5 +1,6 @@
 //! Receipt-bearing, fail-fast runner for recorded-evidence execution.
 
+mod allowance_service;
 mod autonomous;
 mod campaign_inference_service;
 mod deps;
@@ -15,6 +16,9 @@ pub use normal_chat::{
 };
 mod sealed_completion;
 
+pub use allowance_service::{
+    AllowanceCampaignService, AllowanceChargeV1, AllowanceReadV1, AllowanceReservedV1,
+};
 pub use autonomous::{
     AutonomousActionV1, AutonomousBudgetV1, AutonomousCancellation, AutonomousContextV1,
     AutonomousError, AutonomousExecutor, AutonomousIntentV1, AutonomousPlanV1, AutonomousPlanner,

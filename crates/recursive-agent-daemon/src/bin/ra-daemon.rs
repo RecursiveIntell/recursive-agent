@@ -48,56 +48,73 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(clap::Args, Debug)]
+struct ServeArgs {
+    /// Parent directory for content-addressed run roots.
+    #[arg(long)]
+    root: PathBuf,
+    /// Private socket path (created 0600 under an owned runtime dir).
+    #[arg(long, default_value = recursive_agent_daemon::DEFAULT_SOCKET_PATH)]
+    socket: PathBuf,
+    /// Optional canonical source root admitted to the deterministic
+    /// `repo_audit` tool. No source path is accepted from an operation.
+    #[arg(long)]
+    audit_root: Option<PathBuf>,
+    /// Max concurrent connections.
+    #[arg(long, default_value_t = 4)]
+    max_concurrent: usize,
+    /// Owned mode-0600 JSON array of one or two exact bounded V1 shell operations.
+    /// Use a dedicated socket/root; incompatible with other effect enrollments.
+    #[arg(long)]
+    closed_commands_file: Option<PathBuf>,
+    /// Strictly owned JSON enrollment record containing the Electron public
+    /// verifier key. When omitted, production permit issuance stays disabled.
+    #[arg(long)]
+    production_verifier_file: Option<PathBuf>,
+    /// Exact existing root that a production witness may write beneath.
+    /// Required whenever a production verifier enrollment is configured.
+    #[arg(long)]
+    production_write_root: Option<PathBuf>,
+    /// Operator-owned scope/controller enrollment. Scope grants cannot be
+    /// supplied through IPC. The native authority must be initialized first.
+    #[arg(long)]
+    context_authority_file: Option<PathBuf>,
+    /// Strictly owned mode-0600, single-link Forge enrollment. Dedicated
+    /// effect root: incompatible with every other enrollment and requires
+    /// --max-concurrent 1.
+    #[arg(long)]
+    forge_enrollment_file: Option<PathBuf>,
+    /// Strictly owned mode-0600, single-link JSON naming an EXISTING
+    /// campaign inference enrollment (funding grant, bound terms, family
+    /// root). Nothing is enrolled, bound or initialized by this flag;
+    /// every owner check runs afresh. Dedicated monetary root:
+    /// incompatible with every other enrollment and requires
+    /// --max-concurrent 1 and at least one --admitted-tariff-id.
+    #[arg(long, requires = "admitted_tariff_id")]
+    campaign_inference_context: Option<PathBuf>,
+    /// Tariff id the operator admits for this start (repeatable). The
+    /// bound terms must carry exactly an admitted pinned tariff entry.
+    #[arg(long, requires = "campaign_inference_context")]
+    admitted_tariff_id: Vec<String>,
+    /// Strictly owned mode-0600, single-link allowance campaign context
+    /// (Codex Business route; resource caps, no money). Binds the bank on
+    /// first start; startup recovery settles crash orphans `unknown`
+    /// before serving. Dedicated root: incompatible with every other
+    /// enrollment (including --campaign-inference-context) and requires
+    /// --max-concurrent 1.
+    #[arg(long)]
+    campaign_allowance_context: Option<PathBuf>,
+}
+
 #[derive(Subcommand, Debug)]
 enum Cmd {
     /// Serve authenticated native IPC on a private socket.
-    Serve {
-        /// Parent directory for content-addressed run roots.
+    Serve(Box<ServeArgs>),
+    /// Read-only status of an allowance campaign. Takes no lock, creates
+    /// nothing and grants nothing.
+    AllowanceStatus {
         #[arg(long)]
-        root: PathBuf,
-        /// Private socket path (created 0600 under an owned runtime dir).
-        #[arg(long, default_value = recursive_agent_daemon::DEFAULT_SOCKET_PATH)]
-        socket: PathBuf,
-        /// Optional canonical source root admitted to the deterministic
-        /// `repo_audit` tool. No source path is accepted from an operation.
-        #[arg(long)]
-        audit_root: Option<PathBuf>,
-        /// Max concurrent connections.
-        #[arg(long, default_value_t = 4)]
-        max_concurrent: usize,
-        /// Owned mode-0600 JSON array of one or two exact bounded V1 shell operations.
-        /// Use a dedicated socket/root; incompatible with other effect enrollments.
-        #[arg(long)]
-        closed_commands_file: Option<PathBuf>,
-        /// Strictly owned JSON enrollment record containing the Electron public
-        /// verifier key. When omitted, production permit issuance stays disabled.
-        #[arg(long)]
-        production_verifier_file: Option<PathBuf>,
-        /// Exact existing root that a production witness may write beneath.
-        /// Required whenever a production verifier enrollment is configured.
-        #[arg(long)]
-        production_write_root: Option<PathBuf>,
-        /// Operator-owned scope/controller enrollment. Scope grants cannot be
-        /// supplied through IPC. The native authority must be initialized first.
-        #[arg(long)]
-        context_authority_file: Option<PathBuf>,
-        /// Strictly owned mode-0600, single-link Forge enrollment. Dedicated
-        /// effect root: incompatible with every other enrollment and requires
-        /// --max-concurrent 1.
-        #[arg(long)]
-        forge_enrollment_file: Option<PathBuf>,
-        /// Strictly owned mode-0600, single-link JSON naming an EXISTING
-        /// campaign inference enrollment (funding grant, bound terms, family
-        /// root). Nothing is enrolled, bound or initialized by this flag;
-        /// every owner check runs afresh. Dedicated monetary root:
-        /// incompatible with every other enrollment and requires
-        /// --max-concurrent 1 and at least one --admitted-tariff-id.
-        #[arg(long, requires = "admitted_tariff_id")]
-        campaign_inference_context: Option<PathBuf>,
-        /// Tariff id the operator admits for this start (repeatable). The
-        /// bound terms must carry exactly an admitted pinned tariff entry.
-        #[arg(long, requires = "campaign_inference_context")]
-        admitted_tariff_id: Vec<String>,
+        context: PathBuf,
     },
     /// Permanently fence a native external namespace and print its enrollment
     /// challenge. Does not enroll a controller or authorize any effect.
@@ -308,6 +325,63 @@ struct CampaignInferenceContextFileV1 {
     /// 64-hex digest of the Ares build identity this daemon fences on.
     software_generation: String,
     send_timeout_ms: u64,
+}
+
+fn read_allowance_context(
+    path: &std::path::Path,
+) -> Result<recursive_agent_policy::AllowanceCampaignContextV1, Box<dyn std::error::Error>> {
+    let bytes = load_bounded_enrollment(
+        path,
+        EnrollmentPolicy {
+            max_bytes: MAX_CAMPAIGN_CONTEXT_BYTES,
+            exact_0600: true,
+            single_link: true,
+        },
+    )?;
+    Ok(recursive_agent_policy::AllowanceCampaignContextV1::from_bytes(&bytes)?)
+}
+
+/// Admit the allowance context (route and terms first), bind or re-open the
+/// bank, and quarantine crash orphans. Returns only after recovery.
+fn load_allowance_campaign(
+    path: &std::path::Path,
+) -> Result<recursive_agent_runner::AllowanceCampaignService, Box<dyn std::error::Error>> {
+    let context = read_allowance_context(path)?;
+    let service = recursive_agent_runner::AllowanceCampaignService::start(
+        &context,
+        Arc::new(SystemClockAdapter),
+    )?;
+    eprintln!(
+        "ra-daemon: allowance campaign recovery quarantined {} orphaned dispatch(es)",
+        service.startup_quarantined()
+    );
+    Ok(service)
+}
+
+fn allowance_status_json(
+    path: &std::path::Path,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let context = read_allowance_context(path)?;
+    let (bound, status) = recursive_agent_policy::allowance_bank_status_readonly(&context)?;
+    let terms = &context.terms;
+    Ok(serde_json::json!({
+        "schema": "recursive-agent.allowance-status/v1",
+        "route_id": context.route_id,
+        "terms_digest": terms.computed_digest()?.hex(),
+        "bound": bound,
+        "caps": {
+            "max_sends": terms.max_sends,
+            "max_input_tokens_per_send": terms.max_input_tokens_per_send,
+            "max_output_tokens_per_send": terms.max_output_tokens_per_send,
+            "max_total_input_tokens": terms.max_total_input_tokens,
+            "max_total_output_tokens": terms.max_total_output_tokens,
+            "max_seconds_per_send": terms.max_seconds_per_send,
+            "max_seconds_total": terms.max_seconds_total,
+        },
+        "not_before": context.not_before,
+        "expires_at": context.expires_at,
+        "status": status,
+    }))
 }
 
 /// Load and fully admit the campaign context, then recover crash-orphaned
@@ -740,19 +814,38 @@ fn build_runtime(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Serve {
-            root,
-            socket,
-            audit_root,
-            max_concurrent,
-            closed_commands_file,
-            production_verifier_file,
-            production_write_root,
-            context_authority_file,
-            forge_enrollment_file,
-            campaign_inference_context,
-            admitted_tariff_id,
-        } => {
+        Cmd::Serve(args) => {
+            let ServeArgs {
+                root,
+                socket,
+                audit_root,
+                max_concurrent,
+                closed_commands_file,
+                production_verifier_file,
+                production_write_root,
+                context_authority_file,
+                forge_enrollment_file,
+                campaign_inference_context,
+                admitted_tariff_id,
+                campaign_allowance_context,
+            } = *args;
+            // The allowance root is dedicated too. Refuse on flag presence,
+            // before anything is parsed or opened.
+            if campaign_allowance_context.is_some()
+                && (audit_root.is_some()
+                    || production_verifier_file.is_some()
+                    || production_write_root.is_some()
+                    || context_authority_file.is_some()
+                    || forge_enrollment_file.is_some()
+                    || closed_commands_file.is_some()
+                    || campaign_inference_context.is_some()
+                    || max_concurrent != 1)
+            {
+                return Err(
+                    "campaign allowance context requires one connection and no other enrollment"
+                        .into(),
+                );
+            }
             // The campaign monetary root is dedicated, like Forge. Refuse on
             // flag presence before anything is parsed or opened.
             if campaign_inference_context.is_some()
@@ -802,6 +895,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_deref()
                 .map(|path| load_campaign_inference(path, &admitted_tariff_id))
                 .transpose()?;
+            let allowance = campaign_allowance_context
+                .as_deref()
+                .map(load_allowance_campaign)
+                .transpose()?;
             let closed_commands = closed_commands_file
                 .as_deref()
                 .map(load_closed_commands)
@@ -846,6 +943,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(service) = campaign {
                 runtime = runtime.with_campaign_inference(service)?;
             }
+            if let Some(service) = allowance {
+                runtime = runtime.with_allowance_campaign(service)?;
+            }
             // The socket parent is the directory containing the socket path.
             // Expand the documented `~/` default here; a literal `~` would
             // otherwise become a real directory name.
@@ -861,6 +961,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (listener, path) = bind_private_socket(&parent, name)?;
             eprintln!("ra-daemon: serving on {path:?}");
             serve(listener, Arc::new(runtime), max_concurrent)?;
+            Ok(())
+        }
+        Cmd::AllowanceStatus { context } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&allowance_status_json(&context)?)?
+            );
             Ok(())
         }
         Cmd::InitializeContextAuthority { root } => {

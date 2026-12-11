@@ -547,6 +547,9 @@ pub struct RuntimeService {
     /// Dedicated campaign-inference enrollment; exclusive with every other
     /// authority root (it is a monetary root, not an effect root).
     campaign: Option<crate::CampaignInferenceService>,
+    /// Dedicated allowance-campaign enrollment (Codex Business route);
+    /// exclusive with every other authority root, including `campaign`.
+    allowance: Option<crate::AllowanceCampaignService>,
 }
 
 impl RuntimeService {
@@ -576,6 +579,7 @@ impl RuntimeService {
             context_authority: None,
             forge: None,
             campaign: None,
+            allowance: None,
         }
     }
 
@@ -586,11 +590,38 @@ impl RuntimeService {
         mut self,
         service: crate::CampaignInferenceService,
     ) -> Result<Self, RuntimeServiceError> {
-        if self.campaign.is_some() || self.forge.is_some() || self.has_non_forge_authority() {
+        if self.campaign.is_some()
+            || self.allowance.is_some()
+            || self.forge.is_some()
+            || self.has_non_forge_authority()
+        {
             return Err(RuntimeServiceError::CampaignEnrollmentConflict);
         }
         self.campaign = Some(service);
         Ok(self)
+    }
+
+    /// Install the dedicated allowance-campaign root. Startup-only, loaded
+    /// from an operator-owned file by the binary, never from IPC. Exclusive
+    /// with every other authority root, including the monetary campaign.
+    pub fn with_allowance_campaign(
+        mut self,
+        service: crate::AllowanceCampaignService,
+    ) -> Result<Self, RuntimeServiceError> {
+        if self.campaign.is_some()
+            || self.allowance.is_some()
+            || self.forge.is_some()
+            || self.has_non_forge_authority()
+        {
+            return Err(RuntimeServiceError::CampaignEnrollmentConflict);
+        }
+        self.allowance = Some(service);
+        Ok(self)
+    }
+
+    /// The enrolled allowance campaign service, if any.
+    pub fn allowance_campaign(&self) -> Option<&crate::AllowanceCampaignService> {
+        self.allowance.as_ref()
     }
 
     /// The enrolled campaign inference service, when this daemon was started
@@ -610,7 +641,7 @@ impl RuntimeService {
         if self.forge.is_some() {
             return Err(RuntimeServiceError::ForgeEnrollmentConflict);
         }
-        if self.campaign.is_some() {
+        if self.campaign.is_some() || self.allowance.is_some() {
             return Err(RuntimeServiceError::CampaignEnrollmentConflict);
         }
         if operations.is_empty() || operations.len() > 2 {
@@ -657,7 +688,7 @@ impl RuntimeService {
         if self.forge.is_some() {
             return Err(RuntimeServiceError::ForgeEnrollmentConflict);
         }
-        if self.campaign.is_some() {
+        if self.campaign.is_some() || self.allowance.is_some() {
             return Err(RuntimeServiceError::CampaignEnrollmentConflict);
         }
         if self
@@ -674,7 +705,7 @@ impl RuntimeService {
         if self.forge.is_some() {
             return Err(RuntimeServiceError::ForgeEnrollmentConflict);
         }
-        if self.campaign.is_some() {
+        if self.campaign.is_some() || self.allowance.is_some() {
             return Err(RuntimeServiceError::CampaignEnrollmentConflict);
         }
         if self.closed_commands.is_some() {
