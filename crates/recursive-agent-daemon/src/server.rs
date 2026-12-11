@@ -615,7 +615,11 @@ fn dispatch(
         | IpcRequestV1::InferenceBegin { .. }
         | IpcRequestV1::InferenceSettle { .. }
         | IpcRequestV1::InferenceReadback { .. } => {
-            Ok(dispatch_campaign_inference(request, runtime))
+            if runtime.allowance_campaign().is_some() {
+                Ok(dispatch_allowance_campaign(request, runtime))
+            } else {
+                Ok(dispatch_campaign_inference(request, runtime))
+            }
         }
     }
 }
@@ -751,6 +755,135 @@ fn dispatch_campaign_inference(
             Err(denial) => deny(denial),
         },
         // Not a campaign verb; unreachable from the dispatcher above.
+        _ => deny(CampaignInferenceDenialV1::Malformed),
+    }
+}
+
+/// Allowance-route twin of [`dispatch_campaign_inference`]: identical request
+/// shapes and denial set, allowance reply contracts (resource counters only).
+fn dispatch_allowance_campaign(
+    request: &IpcRequestEnvelopeV1,
+    runtime: &RuntimeService,
+) -> serde_json::Value {
+    use crate::campaign_wire::{
+        AllowanceReadbackResponseV1, AllowanceReserveResponseV1, AllowanceSettleResponseV1,
+        BeginResponseV1, BindsWireV1, DenialResponseV1, TransportLeaseWireV1,
+        ALLOWANCE_BEGIN_CONTRACT, ALLOWANCE_READBACK_CONTRACT, ALLOWANCE_RESERVE_CONTRACT,
+        ALLOWANCE_SETTLE_CONTRACT,
+    };
+    use recursive_agent_runner::{
+        CampaignInferenceDenialV1, InferenceReserveInputV1, InferenceSettleInputV1,
+        TRANSPORT_LEASE_SCHEMA_V1,
+    };
+    let request_id = request.request_id.as_str();
+    let deny = |denial: CampaignInferenceDenialV1| {
+        campaign_value(&DenialResponseV1::new(request_id, denial))
+    };
+    let Some(service) = runtime.allowance_campaign() else {
+        return deny(CampaignInferenceDenialV1::OwnerNotConfigured);
+    };
+    match &request.request {
+        IpcRequestV1::InferenceReserve {
+            session_ref,
+            attempt_key,
+            software_generation,
+            route_id,
+            model,
+            api_mode,
+            request_digest,
+            max_input_tokens,
+            max_output_tokens,
+        } => match service.reserve(&InferenceReserveInputV1 {
+            session_ref,
+            attempt_key,
+            software_generation,
+            route_id,
+            model,
+            api_mode,
+            request_digest,
+            max_input_tokens: *max_input_tokens,
+            max_output_tokens: *max_output_tokens,
+        }) {
+            Ok(reserved) => campaign_value(&AllowanceReserveResponseV1 {
+                request_id: request_id.to_string(),
+                contract: ALLOWANCE_RESERVE_CONTRACT.to_string(),
+                reservation_ref: reserved.reservation_ref,
+                record_state: if reserved.already {
+                    "reserved_already"
+                } else {
+                    "reserved"
+                }
+                .to_string(),
+                remaining_sends: reserved.remaining_sends,
+                remaining_input_tokens: reserved.remaining_input_tokens,
+                remaining_output_tokens: reserved.remaining_output_tokens,
+            }),
+            Err(denial) => deny(denial),
+        },
+        IpcRequestV1::InferenceBegin {
+            reservation_ref,
+            request_digest,
+        } => match service.begin(reservation_ref, request_digest) {
+            Ok(begun) => campaign_value(&BeginResponseV1 {
+                request_id: request_id.to_string(),
+                contract: ALLOWANCE_BEGIN_CONTRACT.to_string(),
+                lease: TransportLeaseWireV1 {
+                    schema: TRANSPORT_LEASE_SCHEMA_V1.to_string(),
+                    expires_at_unix_ms: begun.lease.expires_at_unix_ms,
+                    send_timeout_ms: begun.lease.send_timeout_ms,
+                    request_bytes_limit: begun.lease.request_bytes_limit,
+                    output_tokens_limit: begun.lease.output_tokens_limit,
+                },
+                lease_ref: begun.lease_ref,
+                binds: BindsWireV1 {
+                    reservation_ref: begun.binds.reservation_ref,
+                    request_digest: begun.binds.request_digest,
+                    route_id: begun.binds.route_id,
+                    model: begun.binds.model,
+                    software_generation: begun.binds.software_generation,
+                    session_ref: begun.binds.session_ref,
+                },
+            }),
+            Err(denial) => deny(denial),
+        },
+        IpcRequestV1::InferenceSettle {
+            lease_ref,
+            outcome,
+            response_digest,
+            evidence_digest,
+            input_tokens,
+            output_tokens,
+        } => match service.settle(&InferenceSettleInputV1 {
+            lease_ref,
+            outcome,
+            response_digest: response_digest.as_deref(),
+            evidence_digest: evidence_digest.as_deref(),
+            input_tokens: *input_tokens,
+            output_tokens: *output_tokens,
+        }) {
+            Ok(charged) => campaign_value(&AllowanceSettleResponseV1 {
+                request_id: request_id.to_string(),
+                contract: ALLOWANCE_SETTLE_CONTRACT.to_string(),
+                settled: true,
+                charged_input_tokens: charged.input_tokens,
+                charged_output_tokens: charged.output_tokens,
+            }),
+            Err(denial) => deny(denial),
+        },
+        IpcRequestV1::InferenceReadback {
+            session_ref,
+            attempt_key,
+            request_digest,
+        } => match service.readback(session_ref, attempt_key, request_digest) {
+            Ok(read) => campaign_value(&AllowanceReadbackResponseV1 {
+                request_id: request_id.to_string(),
+                contract: ALLOWANCE_READBACK_CONTRACT.to_string(),
+                state: read.state.as_str().to_string(),
+                charged_input_tokens: read.charged.input_tokens,
+                charged_output_tokens: read.charged.output_tokens,
+            }),
+            Err(denial) => deny(denial),
+        },
         _ => deny(CampaignInferenceDenialV1::Malformed),
     }
 }

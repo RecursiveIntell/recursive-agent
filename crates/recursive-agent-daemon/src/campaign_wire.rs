@@ -245,3 +245,135 @@ pub fn parse_readback_response(
     }
     Ok(parsed)
 }
+
+// ---- allowance route (Codex Business): resource counters, no money -------
+
+/// Contract tag of the allowance reserve response.
+pub const ALLOWANCE_RESERVE_CONTRACT: &str = "recursive-agent.campaign-allowance/reserve/v1";
+/// Contract tag of the allowance begin response.
+pub const ALLOWANCE_BEGIN_CONTRACT: &str = "recursive-agent.campaign-allowance/begin/v1";
+/// Contract tag of the allowance settle response.
+pub const ALLOWANCE_SETTLE_CONTRACT: &str = "recursive-agent.campaign-allowance/settle/v1";
+/// Contract tag of the allowance readback response.
+pub const ALLOWANCE_READBACK_CONTRACT: &str = "recursive-agent.campaign-allowance/readback/v1";
+
+/// Successful allowance reserve response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowanceReserveResponseV1 {
+    pub request_id: String,
+    pub contract: String,
+    pub reservation_ref: String,
+    /// `reserved` or `reserved_already`.
+    pub record_state: String,
+    pub remaining_sends: u64,
+    pub remaining_input_tokens: u64,
+    pub remaining_output_tokens: u64,
+}
+
+/// Successful allowance settle response. The charge is always the reserved
+/// bounds; observed usage never reduces it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowanceSettleResponseV1 {
+    pub request_id: String,
+    pub contract: String,
+    pub settled: bool,
+    pub charged_input_tokens: u64,
+    pub charged_output_tokens: u64,
+}
+
+/// Successful allowance readback response (both charges 0 when absent).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowanceReadbackResponseV1 {
+    pub request_id: String,
+    pub contract: String,
+    pub state: String,
+    pub charged_input_tokens: u64,
+    pub charged_output_tokens: u64,
+}
+
+/// Parse an allowance reserve reply or deny.
+pub fn parse_allowance_reserve_response(
+    value: &serde_json::Value,
+    request_id: &str,
+) -> Result<AllowanceReserveResponseV1, CampaignWireDeny> {
+    let parsed: AllowanceReserveResponseV1 = exact(
+        value,
+        request_id,
+        |r: &AllowanceReserveResponseV1| &r.request_id,
+        |r| &r.contract,
+        ALLOWANCE_RESERVE_CONTRACT,
+    )?;
+    if parsed.record_state != "reserved" && parsed.record_state != "reserved_already" {
+        return Err(CampaignWireDeny::Unrecognized);
+    }
+    Ok(parsed)
+}
+
+/// Parse an allowance begin reply or deny (same closed lease grammar).
+pub fn parse_allowance_begin_response(
+    value: &serde_json::Value,
+    request_id: &str,
+) -> Result<BeginResponseV1, CampaignWireDeny> {
+    let parsed: BeginResponseV1 = exact(
+        value,
+        request_id,
+        |r: &BeginResponseV1| &r.request_id,
+        |r| &r.contract,
+        ALLOWANCE_BEGIN_CONTRACT,
+    )?;
+    let lease = &parsed.lease;
+    let bounds = [
+        lease.expires_at_unix_ms,
+        lease.send_timeout_ms,
+        lease.request_bytes_limit,
+        lease.output_tokens_limit,
+    ];
+    if lease.schema != TRANSPORT_LEASE_SCHEMA_V1
+        || bounds.iter().any(|b| *b == 0 || *b > MAX_LEASE_BOUND)
+    {
+        return Err(CampaignWireDeny::Unrecognized);
+    }
+    Ok(parsed)
+}
+
+/// Parse an allowance settle reply or deny.
+pub fn parse_allowance_settle_response(
+    value: &serde_json::Value,
+    request_id: &str,
+) -> Result<AllowanceSettleResponseV1, CampaignWireDeny> {
+    let parsed: AllowanceSettleResponseV1 = exact(
+        value,
+        request_id,
+        |r: &AllowanceSettleResponseV1| &r.request_id,
+        |r| &r.contract,
+        ALLOWANCE_SETTLE_CONTRACT,
+    )?;
+    if !parsed.settled {
+        return Err(CampaignWireDeny::Unrecognized);
+    }
+    Ok(parsed)
+}
+
+/// Parse an allowance readback reply or deny.
+pub fn parse_allowance_readback_response(
+    value: &serde_json::Value,
+    request_id: &str,
+) -> Result<AllowanceReadbackResponseV1, CampaignWireDeny> {
+    let parsed: AllowanceReadbackResponseV1 = exact(
+        value,
+        request_id,
+        |r: &AllowanceReadbackResponseV1| &r.request_id,
+        |r| &r.contract,
+        ALLOWANCE_READBACK_CONTRACT,
+    )?;
+    if !matches!(
+        parsed.state.as_str(),
+        "absent" | "reserved" | "dispatched_unsettled" | "settled_observed" | "settled_unknown"
+    ) {
+        return Err(CampaignWireDeny::Unrecognized);
+    }
+    Ok(parsed)
+}

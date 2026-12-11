@@ -299,7 +299,7 @@ fn owner_error(error: &PolicyError) -> CampaignInferenceDenialV1 {
 
 /// Charset for opaque refs: bounded, printable, no whitespace or control, and
 /// never credential-shaped (the owner's own screen).
-fn screen_ref(value: &str) -> Result<(), CampaignInferenceDenialV1> {
+pub(crate) fn screen_ref(value: &str) -> Result<(), CampaignInferenceDenialV1> {
     let ok = !value.is_empty()
         && value.len() <= MAX_REF_BYTES
         && value
@@ -313,7 +313,7 @@ fn screen_ref(value: &str) -> Result<(), CampaignInferenceDenialV1> {
     }
 }
 
-fn parse_digest(value: &str) -> Result<ContentDigest, CampaignInferenceDenialV1> {
+pub(crate) fn parse_digest(value: &str) -> Result<ContentDigest, CampaignInferenceDenialV1> {
     screen_ref(value)?;
     // One spelling per digest: the owner compares digests as strings.
     if value.len() != 64
