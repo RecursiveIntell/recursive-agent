@@ -40,6 +40,11 @@ jobs:
           ref: 414193cbf2c6a958f9933ea128933946d7aa8390
           fetch-depth: 1
           path: Libraries
+          # Libraries is becoming private: read-only PAT (Contents: read on
+          # Libraries only); falls back to the workflow token while it is public.
+          token: ${{ secrets.LIBRARIES_READ_TOKEN || github.token }}
+          # Libraries/ is built (and copied with cp -a): keep the PAT out of .git/config.
+          persist-credentials: false
 
       - name: Verify paired source identity and dependency topology
         env:
