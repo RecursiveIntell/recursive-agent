@@ -1,0 +1,171 @@
+{
+  "generated_at": "2026-08-21T04:37:25.502115+00:00",
+  "matrix": [
+    {
+      "artifacts": {
+        "projection": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-projection.json",
+        "projection_sha256": "941c798c10730e60fef88f995be1a230fb587539a5900ee66c524c6438bbfcab",
+        "receipt": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-verification-receipt.json",
+        "receipt_sha256": "dd47b5d6426762fbc1bde8c3aefe3eef69d8850237524b31f20bb033aab3e243"
+      },
+      "case": "native_fresh_run_pack_and_vault",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "recursive-agent-ledger",
+        "--test",
+        "run_pack_verify",
+        "pack_vault_admits_then_verifies_after_source_is_deleted",
+        "--",
+        "--exact"
+      ],
+      "cwd": "/home/sikmindz/Coding/recursive-agent",
+      "exit_code": 0,
+      "log_path": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/logs/native_fresh_run_pack_and_vault.log",
+      "log_sha256": "a3255d50d67268ef72a108ff90d56961f0810152f097e250b5efe31f372281b3",
+      "state": "verified"
+    },
+    {
+      "artifacts": {
+        "projection": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-projection.json",
+        "projection_sha256": "941c798c10730e60fef88f995be1a230fb587539a5900ee66c524c6438bbfcab",
+        "receipt": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-verification-receipt.json",
+        "receipt_sha256": "dd47b5d6426762fbc1bde8c3aefe3eef69d8850237524b31f20bb033aab3e243"
+      },
+      "case": "native_generated_projection",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "recursive-agent-ledger",
+        "--test",
+        "run_pack_verify",
+        "verified_admission_builds_projection_from_pack_evidence_only",
+        "--",
+        "--exact"
+      ],
+      "cwd": "/home/sikmindz/Coding/recursive-agent",
+      "exit_code": 0,
+      "log_path": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/logs/native_generated_projection.log",
+      "log_sha256": "518f04b5aa7f78b19c55ab538f27fad5cf11454b8b5d4cef234c8c7e714901b0",
+      "state": "verified"
+    },
+    {
+      "artifacts": {
+        "projection": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-projection.json",
+        "projection_sha256": "941c798c10730e60fef88f995be1a230fb587539a5900ee66c524c6438bbfcab",
+        "receipt": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-verification-receipt.json",
+        "receipt_sha256": "dd47b5d6426762fbc1bde8c3aefe3eef69d8850237524b31f20bb033aab3e243"
+      },
+      "case": "claimledger_generated_retry_tamper_conflict",
+      "command": [
+        "uv",
+        "run",
+        "--python",
+        "3.11",
+        "--extra",
+        "dev",
+        "python",
+        "scripts/witnessed_workbench_fixture.py",
+        "--projection",
+        "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-projection.json",
+        "--verification-receipt",
+        "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-verification-receipt.json",
+        "--storage-root",
+        "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/claim-ledger-store",
+        "--negative-root",
+        "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/claim-ledger-negative",
+        "--result",
+        "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/claim-ledger-result.json"
+      ],
+      "cwd": "/home/sikmindz/Coding/ClaimLedger",
+      "exit_code": 0,
+      "log_path": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/logs/claimledger_generated_retry_tamper_conflict.log",
+      "log_sha256": "67e26dca3ba48a062ab84ede42727c94d86e542b95b5a7d36f616cc7c1b943d4",
+      "state": "verified"
+    },
+    {
+      "artifacts": {
+        "projection": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-projection.json",
+        "projection_sha256": "941c798c10730e60fef88f995be1a230fb587539a5900ee66c524c6438bbfcab",
+        "receipt": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-verification-receipt.json",
+        "receipt_sha256": "dd47b5d6426762fbc1bde8c3aefe3eef69d8850237524b31f20bb033aab3e243"
+      },
+      "case": "mnemes_generated_retry_same_key_conflict",
+      "command": [
+        "cargo",
+        "test",
+        "--offline",
+        "--test",
+        "witnessed_workbench_fixture",
+        "imports_real_generated_projection_when_fixture_paths_are_explicit",
+        "--",
+        "--exact"
+      ],
+      "cwd": "/home/sikmindz/Coding/mnemes",
+      "exit_code": 101,
+      "log_path": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/logs/mnemes_generated_retry_same_key_conflict.log",
+      "log_sha256": "f8096203cb17c288c07bca7450b0f35fb2ab2a66ce095bdff765c97da3ed455d",
+      "state": "blocked"
+    },
+    {
+      "artifact_path": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/unavailable-pack",
+      "artifacts": {
+        "projection": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-projection.json",
+        "projection_sha256": "941c798c10730e60fef88f995be1a230fb587539a5900ee66c524c6438bbfcab",
+        "receipt": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-verification-receipt.json",
+        "receipt_sha256": "dd47b5d6426762fbc1bde8c3aefe3eef69d8850237524b31f20bb033aab3e243"
+      },
+      "case": "unavailable_pack",
+      "exit_code": 0,
+      "observation": "owner input removed; no import attempted",
+      "state": "verified"
+    },
+    {
+      "artifact_path": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/tampered-projection.json",
+      "artifacts": {
+        "projection": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-projection.json",
+        "projection_sha256": "941c798c10730e60fef88f995be1a230fb587539a5900ee66c524c6438bbfcab",
+        "receipt": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-verification-receipt.json",
+        "receipt_sha256": "dd47b5d6426762fbc1bde8c3aefe3eef69d8850237524b31f20bb033aab3e243"
+      },
+      "case": "tamper_generated_projection",
+      "exit_code": 0,
+      "observation": "mutated generated bytes staged for owner rejection",
+      "sha256": "af0120362da3f8c58fc771438408cb529faee4e888e621a2da154f04a3c50788",
+      "state": "verified"
+    }
+  ],
+  "network": "forbidden",
+  "owner_results": {
+    "claim_ledger": {
+      "bundle_id": "bdl_ff8ccd09e8c6dee5c488",
+      "idempotent": true,
+      "import_id": "rpi_dda260a0675597697602",
+      "projection_sha256": "941c798c10730e60fef88f995be1a230fb587539a5900ee66c524c6438bbfcab",
+      "schema": "witnessed-workbench.claim-ledger-fixture-result/v1",
+      "state": "pack_verified",
+      "support_state": "supported",
+      "tamper_rejected_without_durable_state": true,
+      "verification_receipt_sha256": "dd47b5d6426762fbc1bde8c3aefe3eef69d8850237524b31f20bb033aab3e243"
+    },
+    "mnemes": {
+      "reason": "owner did not emit result; see log",
+      "state": "blocked"
+    }
+  },
+  "passed": false,
+  "projection": {
+    "path": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-projection.json",
+    "sha256": "941c798c10730e60fef88f995be1a230fb587539a5900ee66c524c6438bbfcab"
+  },
+  "schema": "witnessed-workbench.generated-three-owner/v2",
+  "scope_note": "Disposable local conformance only; no production deployment claim.",
+  "state": "degraded",
+  "test_only": true,
+  "verification_receipt": {
+    "path": "/home/sikmindz/Coding/recursive-agent/docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-verification-receipt.json",
+    "sha256": "dd47b5d6426762fbc1bde8c3aefe3eef69d8850237524b31f20bb033aab3e243"
+  }
+}

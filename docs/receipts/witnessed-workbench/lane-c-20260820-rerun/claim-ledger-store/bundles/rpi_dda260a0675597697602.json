@@ -1,0 +1,141 @@
+{
+  "bundle_id": "bdl_ff8ccd09e8c6dee5c488",
+  "claims": [
+    {
+      "admission_state": "active",
+      "claim_id": "clm_dda260a0675597697602",
+      "claim_text": "Exact run pack 0c47093a30ecc5ea44d99921807545a9685274e0dc9bfd38ea3fd1010c18d5f7 passed the named offline verifier for projection 18bcffded7f4350e812fada14dc19c8a5e1ac60726432f6bc6317ccf6560b965.",
+      "claim_type": "bounded_run_pack_verification",
+      "confidence": 0.0,
+      "created_at": null,
+      "evidence_bundle_ref": "evb_33fe0ffcf1b4ad06facb",
+      "metadata": {
+        "degradation": [],
+        "global_truth": false,
+        "pack_content_digest": "97682d8948843c1d6fd813406bb025735bcc2376eb1fb43f9a877399e83b4a8d",
+        "pack_manifest_digest": "0c47093a30ecc5ea44d99921807545a9685274e0dc9bfd38ea3fd1010c18d5f7",
+        "projection_id": "18bcffded7f4350e812fada14dc19c8a5e1ac60726432f6bc6317ccf6560b965",
+        "verification_receipt_digest": "96e24f9af6d42ed75cf236dea15723d7a08a141e04a5707feb2989afbef9c220"
+      },
+      "normalized_claim": "Exact run pack 0c47093a30ecc5ea44d99921807545a9685274e0dc9bfd38ea3fd1010c18d5f7 passed the named offline verifier for projection 18bcffded7f4350e812fada14dc19c8a5e1ac60726432f6bc6317ccf6560b965.",
+      "proof_debt": [],
+      "rationale": "Bound to immutable pack and detached Recursive Agent verification receipt.",
+      "recommended_action": "Do not promote this bounded verification claim to global truth.",
+      "risk_flags": [],
+      "source_id": "src_f92ab6db25413c7796c9",
+      "span_id": "spn_33fe0ffcf1b4ad06facb",
+      "status": "observed",
+      "support_judgment_ref": "sup_40ba8181d47026f4b15d",
+      "temporal_extent": null,
+      "workflow_disposition": "none"
+    }
+  ],
+  "contradiction_records": [],
+  "contradiction_resolution_receipts": [],
+  "created_recorded_time": "2026-08-21T04:37:25.066186Z",
+  "evidence_bundles": [
+    {
+      "claim_id": "clm_dda260a0675597697602",
+      "created_recorded_time": "2026-08-21T04:37:25.066293Z",
+      "evidence_bundle_id": "evb_33fe0ffcf1b4ad06facb",
+      "evidence_links": [
+        {
+          "digest": "16b0919e2740eae360a8ee88d47893bf175491b3f12628c71c8c12037b82ad67",
+          "quote": "Exact run pack 0c47093a30ecc5ea44d99921807545a9685274e0dc9bfd38ea3fd1010c18d5f7 passed the named offline verifier for projection 18bcffded7f4350e812fada14dc19c8a5e1ac60726432f6bc6317ccf6560b965.",
+          "relation": "source_span_anchor_only",
+          "source_id": "src_f92ab6db25413c7796c9",
+          "span_id": "spn_33fe0ffcf1b4ad06facb",
+          "support_role": "external_receipt_bound"
+        }
+      ],
+      "omitted_evidence_refs": []
+    }
+  ],
+  "export_receipt": null,
+  "export_receipt_ref": null,
+  "external_source_receipts": [],
+  "graph_surfaces": [],
+  "ledger_append_receipts": [],
+  "omission_records": [],
+  "prov_projection_receipts": [],
+  "retrieval_witnesses": [],
+  "review_queue": [],
+  "schema": "ClaimLedgerBundleV1",
+  "source_index": {
+    "sources": [
+      {
+        "bytes_size": 0,
+        "degradation": [],
+        "digest": "941c798c10730e60fef88f995be1a230fb587539a5900ee66c524c6438bbfcab",
+        "kind": "recursive_agent_run_pack_projection",
+        "loaded_at": null,
+        "path": "run_pack_projection/18bcffded7f4350e812fada14dc19c8a5e1ac60726432f6bc6317ccf6560b965",
+        "source_id": "src_f92ab6db25413c7796c9"
+      }
+    ],
+    "spans": [
+      {
+        "digest": "16b0919e2740eae360a8ee88d47893bf175491b3f12628c71c8c12037b82ad67",
+        "end_line": null,
+        "heading_path": [
+          "Run Pack Verification"
+        ],
+        "source_id": "src_f92ab6db25413c7796c9",
+        "span_id": "spn_33fe0ffcf1b4ad06facb",
+        "start_line": null,
+        "text": "Exact run pack 0c47093a30ecc5ea44d99921807545a9685274e0dc9bfd38ea3fd1010c18d5f7 passed the named offline verifier for projection 18bcffded7f4350e812fada14dc19c8a5e1ac60726432f6bc6317ccf6560b965."
+      }
+    ]
+  },
+  "supersession_receipts": [
+    {
+      "rationale": "support admission supersedes prior support judgment",
+      "receipt_version": "SupersessionReceiptV1",
+      "recorded_time": "2026-08-21T04:37:25.071363Z",
+      "superseded_ref": "sup_23a101a300a44188f78b",
+      "superseding_ref": "sup_40ba8181d47026f4b15d",
+      "supersession_receipt_id": "ssr_10f70347f3930e5e30da"
+    }
+  ],
+  "support_admission_receipts": [
+    {
+      "admitted_support_state": "supported",
+      "claim_id": "clm_dda260a0675597697602",
+      "method": "external_receipt_admitted",
+      "new_support_judgment_ref": "sup_40ba8181d47026f4b15d",
+      "operator_ref": null,
+      "previous_support_judgment_ref": "sup_23a101a300a44188f78b",
+      "proof_debt_waiver": null,
+      "proof_payload": {
+        "degradation_trust_note": "Bundle-scoped evidence only; it does not prove agent content or global truth.",
+        "expected_assertion": null,
+        "external_receipt_digest": "96e24f9af6d42ed75cf236dea15723d7a08a141e04a5707feb2989afbef9c220",
+        "external_receipt_ref": "recursive-agent:96e24f9af6d42ed75cf236dea15723d7a08a141e04a5707feb2989afbef9c220",
+        "fixture_digest": null,
+        "fixture_ref": null,
+        "operator_ref": null,
+        "source_adapter": "recursive-agent.run-pack-verifier/v1"
+      },
+      "rationale": "Exact projection digest and immutable pack digests match the detached Recursive Agent verification receipt.",
+      "receipt_version": "SupportAdmissionReceiptV1",
+      "recorded_time": "2026-08-21T04:37:25.071343Z",
+      "support_admission_receipt_id": "sar_01310158be105f9cf271"
+    }
+  ],
+  "support_judgments": [
+    {
+      "claim_id": "clm_dda260a0675597697602",
+      "contradiction_refs": [],
+      "created_recorded_time": "2026-08-21T04:37:25.071305Z",
+      "evidence_bundle_ref": "evb_33fe0ffcf1b4ad06facb",
+      "method": "external_receipt_admitted",
+      "proof_debt": [
+        "none"
+      ],
+      "rationale": "Exact projection digest and immutable pack digests match the detached Recursive Agent verification receipt.",
+      "support_judgment_id": "sup_40ba8181d47026f4b15d",
+      "support_state": "supported"
+    }
+  ],
+  "view_built_time": "2026-08-21T04:37:25.071198Z"
+}

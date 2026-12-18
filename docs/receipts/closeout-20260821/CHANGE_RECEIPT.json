@@ -1,0 +1,93 @@
+{
+  "schema": "ChangeReceiptV1",
+  "task_id": "recursive-agent-delegation-112d0793-verification-closeout-20260821",
+  "evidence_cutoff": "2026-08-21T04:39:33Z",
+  "source_owner": {
+    "repository": "recursive-agent",
+    "root": "/home/sikmindz/Coding/recursive-agent",
+    "branch": "main",
+    "head": "469777c54b170b2c6f288fae1b6e43dbb2fa5b4a"
+  },
+  "intended_scope": [
+    "reconcile the completed delegation batch against current source and dirty worktree state",
+    "rerun formatting, locked workspace tests, locked workspace clippy, and Hermes-native tests",
+    "rerun generated three-owner witnessed-workbench conformance from a fresh empty root",
+    "preserve honest machine-readable evidence for any blocked owner"
+  ],
+  "non_goals": [
+    "commit, push, merge, publish, deploy, delete, reset, or clean unrelated worktree state",
+    "modify ~/Coding/Libraries or /home/sikmindz/Coding/mnemes dependencies",
+    "claim production or release readiness from local test evidence",
+    "substitute frozen fixture bytes for native generated projection bytes"
+  ],
+  "changed_paths": [
+    "crates/recursive-agent-daemon/src/protocol.rs",
+    "crates/recursive-agent-daemon/src/server.rs",
+    "crates/recursive-agent-ledger/src/lib.rs",
+    "crates/recursive-agent-ledger/tests/pack_vault_recovery.rs",
+    "crates/recursive-agent-mcts/src/lib.rs",
+    "crates/recursive-agent-memory/src/lib.rs",
+    "crates/recursive-agent-skills/src/lib.rs",
+    "integrations/hermes-native/__init__.py",
+    "integrations/hermes-native/client.py",
+    "scripts/phase5_offline_conformance.py",
+    "docs/receipts/witnessed-workbench/lane-c-20260820-rerun/",
+    "docs/receipts/closeout-20260821/CHANGE_RECEIPT.json"
+  ],
+  "validation": {
+    "passed": [
+      "cargo fmt --all -- --check (exit 0)",
+      "cargo test --workspace --all-targets --no-fail-fast (exit 0)",
+      "cargo test --workspace --all-targets --no-fail-fast --locked (exit 0)",
+      "cargo clippy --workspace --all-targets -- -D warnings (exit 0)",
+      "cargo clippy --workspace --all-targets --locked -- -D warnings (exit 0)",
+      "PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q --rootdir=integrations/hermes-native/tests integrations/hermes-native/tests (7 passed)",
+      "git diff --check (exit 0)",
+      "native_fresh_run_pack_and_vault (exit 0)",
+      "native_generated_projection (exit 0)",
+      "ClaimLedger generated projection adapter (exit 0; pack_verified; tamper rejected without durable state)",
+      "Lane C receipt JSON and referenced artifact hashes verified locally"
+    ],
+    "blocked": [
+      "Mnemes generated projection adapter: cargo test --offline exits 101 because allocator-api2 v0.2.21 is unavailable locally and offline mode forbids the required download"
+    ],
+    "skipped": [
+      "no live/provider/network execution; the conformance harness explicitly records network=forbidden",
+      "no commit/push/deploy/publication",
+      "no cleanup of unrelated dirty or generated worktree paths"
+    ]
+  },
+  "artifacts": [
+    {
+      "path": "docs/receipts/witnessed-workbench/lane-c-20260820-rerun/phase5-conformance.json",
+      "sha256": "391838d5e87f74a4784d568202de1e951ffe56dcbe65ac2da958bcd3b0796219"
+    },
+    {
+      "path": "docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-projection.json",
+      "sha256": "941c798c10730e60fef88f995be1a230fb587539a5900ee66c524c6438bbfcab"
+    },
+    {
+      "path": "docs/receipts/witnessed-workbench/lane-c-20260820-rerun/recursive-agent-verification-receipt.json",
+      "sha256": "dd47b5d6426762fbc1bde8c3aefe3eef69d8850237524b31f20bb033aab3e243"
+    }
+  ],
+  "evidence_state": {
+    "recursive_agent_native_generation": "verified",
+    "pack_vault_recovery_and_run_pack": "verified",
+    "deterministic_memory_skills_and_mcts": "verified by locked workspace tests and clippy",
+    "typed_ipc_cancellation_and_hermes_adapter": "verified by locked workspace tests and Hermes-native pytest",
+    "claim_ledger_generated_projection": "verified",
+    "mnemes_generated_projection": "blocked/unknown",
+    "lane_c_overall": "degraded; passed=false",
+    "full_acceptance_bundle": "blocked/unknown"
+  },
+  "unresolved_delta": [
+    "Make allocator-api2 v0.2.21 available in the Mnemes build environment or rerun with authorized dependency access, then rerun the exact Mnemes case.",
+    "Recompute the final three-owner Lane C receipt only after the Mnemes case passes; the preserved rerun receipt must remain degraded meanwhile.",
+    "Resolve attribution and authorization for the broader pre-existing dirty worktree before any commit or release operation.",
+    "Run any separately authorized clean-host restore or release gate after the full three-owner conformance gate is green."
+  ],
+  "rollback": "No source rollback was performed. No commit or external mutation occurred. Preserve the current dirty worktree; if the fresh rerun evidence must be quarantined, remove only docs/receipts/witnessed-workbench/lane-c-20260820-rerun/ and this closeout packet under explicit path-level authorization.",
+  "next_gate": "Resolve the offline Mnemes allocator-api2 dependency blocker, rerun the exact generated-projection Mnemes test, and update a new receipt without overwriting this degraded evidence.",
+  "complete": false
+}

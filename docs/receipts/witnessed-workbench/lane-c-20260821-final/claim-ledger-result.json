@@ -1,0 +1,11 @@
+{
+  "bundle_id": "bdl_53a6dd02f185305b90a8",
+  "idempotent": true,
+  "import_id": "rpi_415cdd615dd2af1c6fc9",
+  "projection_sha256": "2c2f43e4ed55840dd32f1d8d378d04d361ec42333a2afd86e432bef94e92749d",
+  "schema": "witnessed-workbench.claim-ledger-fixture-result/v1",
+  "state": "pack_verified",
+  "support_state": "supported",
+  "tamper_rejected_without_durable_state": true,
+  "verification_receipt_sha256": "98de0774629fb1d332965e82eab1a356246adc7aa4c3cf026e61222f37b7794d"
+}

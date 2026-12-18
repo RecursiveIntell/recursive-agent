@@ -1,0 +1,52 @@
+{
+  "schema": "ChangeReceiptV1",
+  "version": 1,
+  "task_id": "20260821T134051Z-close-locally-implementable-p0-provenance-and-autonomous-loop-ev",
+  "source_identity": {
+    "branch": "main",
+    "head": "469777c54b170b2c6f288fae1b6e43dbb2fa5b4a",
+    "root": "/home/sikmindz/Coding/recursive-agent"
+  },
+  "goal": "Close locally implementable P0 provenance and bounded-autonomy evidence debt without external effects.",
+  "changed_paths": [
+    "README.md",
+    "docs/claims.md",
+    "crates/recursive-agent-ledger/src/lib.rs",
+    "crates/recursive-agent-ledger/tests/pack_vault_recovery.rs",
+    "crates/recursive-agent-runner/src/autonomous.rs",
+    "crates/recursive-agent-runner/src/runtime.rs",
+    "crates/recursive-agent-runner/tests/phase2_runtime_service.rs",
+    "docs/receipts/autonomous-loop-20260821/",
+    "docs/receipts/recursive-agent-remediation-20260821/"
+  ],
+  "commands": [
+    "cargo test --workspace --all-targets --locked --no-fail-fast=0",
+    "cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "cargo fmt --all -- --check",
+    "cargo deny check advisories bans licenses sources",
+    "cargo fuzz --version"
+  ],
+  "checks": [
+    {"gate_id": "G-001", "status": "PASS", "command": "cargo test --workspace --all-targets --locked --no-fail-fast=0"},
+    {"gate_id": "G-002", "status": "PASS", "command": "cargo clippy --workspace --all-targets --locked -- -D warnings"},
+    {"gate_id": "G-003", "status": "PASS", "command": "cargo fmt --all -- --check"},
+    {"gate_id": "G-004", "status": "BLOCKED", "command": "cargo deny check advisories bans licenses sources", "reason": "exit 4: webpki-roots CDLA-Permissive-2.0 rejected"},
+    {"gate_id": "G-005", "status": "BLOCKED", "command": "cargo fuzz --version", "reason": "cargo-fuzz unavailable"},
+    {"gate_id": "G-006", "status": "DEGRADED", "command": "three-owner conformance", "reason": "Mnemes offline build requires uncached allocator-api2"},
+    {"gate_id": "G-007", "status": "NOT_RUN", "command": "authorized public-boundary provider/autonomy/reliability acceptance", "reason": "No promotion evidence recorded"},
+    {"gate_id": "G-008", "status": "PASS", "command": "cargo test -p recursive-agent-ledger --test pack_vault_recovery", "reason": "14 recovery/tamper tests passed after durable-admission repair"},
+    {"gate_id": "G-009", "status": "PASS", "command": "cargo test -p recursive-agent-runner autonomous::tests::mcts_selection_executes_only_the_highest_scored_intent -- --exact", "reason": "RED reproduced low-priority execution; GREEN executes only the MCTS-selected intent"},
+    {"gate_id": "G-010", "status": "PASS", "command": "cargo test -p recursive-agent-runner autonomous::tests::recursive_child_is_lineaged_and_restart_verifiable -- --exact", "reason": "Existing recursive-child invariant still passes after selection change"},
+    {"gate_id": "G-011", "status": "PASS", "command": "cargo clippy -p recursive-agent-runner --all-targets -- -D warnings", "reason": "Strict runner Clippy passed after selection change"}
+  ],
+  "remaining_delta": [
+    "Authorized live-provider public-CLI acceptance and failure evidence",
+    "Autonomous recursion and native child-lineage acceptance evidence",
+    "Real installed-host integration evidence",
+    "Reliability/availability acceptance criteria and evidence",
+    "Cargo-deny policy resolution, operational fuzzing, and complete three-owner conformance"
+  ],
+  "rollback": "Documentation-only changes may be reverted under explicit controller authorization. No source, commit, push, deployment, or external mutation is authorized by this receipt.",
+  "complete": false,
+  "evidence_state": "observed_passes_with_blocks"
+}
