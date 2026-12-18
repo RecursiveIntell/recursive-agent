@@ -84,6 +84,24 @@ impl CampaignInferenceStateV2 {
     }
 }
 impl FamilyAuthorityStore {
+    fn check_campaign_directory_identity(
+        stored: (u64, u64),
+        live: (u64, u64),
+    ) -> Result<(), PolicyError> {
+        if stored == live {
+            return Ok(());
+        }
+        if stored.1 == live.1 {
+            return Err(PolicyError::RootDeviceChanged {
+                stored: stored.0,
+                live: live.0,
+            });
+        }
+        Err(PolicyError::PermitStateConflict)
+    }
+}
+
+impl FamilyAuthorityStore {
     pub(super) fn inference_path_exists(&self, name: &str) -> Result<bool, PolicyError> {
         match secure_open_at(
             &self.root,
@@ -109,11 +127,15 @@ impl FamilyAuthorityStore {
         )?);
         let identity = directory_identity(&permits)?;
         let root = &association.root;
-        if self.root_identity() != (root.family_root_device, root.family_root_inode)
-            || (identity.0, identity.1) != (root.permit_root_device, root.permit_root_inode)
-            || state.grant != root.family_grant
-            || state.normal_chat_session.is_none()
-        {
+        Self::check_campaign_directory_identity(
+            (root.family_root_device, root.family_root_inode),
+            self.root_identity(),
+        )?;
+        Self::check_campaign_directory_identity(
+            (root.permit_root_device, root.permit_root_inode),
+            (identity.0, identity.1),
+        )?;
+        if state.grant != root.family_grant || state.normal_chat_session.is_none() {
             return Err(PolicyError::PermitStateConflict);
         }
         Ok(())
@@ -443,5 +465,30 @@ impl FamilyAuthorityStore {
             .map_err(std::io::Error::from)?;
         self.root.sync_all()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod campaign_root_identity_tests {
+    use super::*;
+
+    #[test]
+    fn same_inode_device_change_is_a_typed_fail_closed_error() {
+        let result =
+            FamilyAuthorityStore::check_campaign_directory_identity((57, 8123), (59, 8123));
+        assert!(matches!(
+            result,
+            Err(PolicyError::RootDeviceChanged {
+                stored: 57,
+                live: 59
+            })
+        ));
+    }
+
+    #[test]
+    fn replacement_inode_remains_a_generic_conflict() {
+        let result =
+            FamilyAuthorityStore::check_campaign_directory_identity((57, 8123), (57, 9999));
+        assert!(matches!(result, Err(PolicyError::PermitStateConflict)));
     }
 }

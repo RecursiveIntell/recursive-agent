@@ -1611,6 +1611,10 @@ pub enum PolicyError {
     },
     #[error("permit state conflicts with an existing durable record")]
     PermitStateConflict,
+    #[error(
+        "campaign root device changed without an authorized rebind (stored {stored}, live {live})"
+    )]
+    RootDeviceChanged { stored: u64, live: u64 },
     #[error("permit root is unsafe: {0}")]
     UnsafePermitRoot(String),
     #[error("permit store io: {0}")]
