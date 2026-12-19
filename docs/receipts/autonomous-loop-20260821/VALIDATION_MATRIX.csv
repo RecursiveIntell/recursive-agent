@@ -1,0 +1,11 @@
+gate_id,claim_or_invariant,command_or_witness,required,status,evidence_ref,notes
+G-000,source identity and owner map reviewed,manual receipt review,true,OBSERVED,docs/receipts/autonomous-loop-20260821/CHANGE_RECEIPT.json,Receipt is documentary evidence only; working tree remains dirty.
+G-001,workspace all-target tests,cargo test --workspace --all-targets --locked --no-fail-fast=0,true,PASS,docs/receipts/autonomous-loop-20260821/CHANGE_RECEIPT.json,Observed local command pass; not a release or reliability claim.
+G-002,strict workspace Clippy,cargo clippy --workspace --all-targets --locked -- -D warnings,true,PASS,docs/receipts/autonomous-loop-20260821/CHANGE_RECEIPT.json,Observed local command pass; not a provider or integration claim.
+G-003,workspace formatting,cargo fmt --all -- --check,true,PASS,docs/receipts/autonomous-loop-20260821/CHANGE_RECEIPT.json,Observed local formatting pass only.
+G-004,model fixture routes to native submit,runtime_service_model_loop_executes_fixture_plan_through_native_submit,true,PASS,docs/receipts/autonomous-loop-20260821/CHANGE_RECEIPT.json,Fixture-only evidence; no live provider or model-quality proof.
+G-005,supply-chain policy,cargo deny check advisories bans licenses sources,true,BLOCKED,docs/receipts/autonomous-loop-20260821/CHANGE_RECEIPT.json,Exit 4 because webpki-roots CDLA-Permissive-2.0 is rejected.
+G-006,operational fuzzing,cargo fuzz --version,true,BLOCKED,docs/receipts/autonomous-loop-20260821/CHANGE_RECEIPT.json,cargo-fuzz unavailable.
+G-007,live provider public CLI acceptance,ra autonomous with authorized live endpoint,true,NOT_RUN,docs/receipts/autonomous-loop-20260821/CHANGE_RECEIPT.json,No authorized live provider execution recorded.
+G-008,autonomous recursion and native child lineage,public-boundary lineage acceptance,true,NOT_RUN,docs/receipts/autonomous-loop-20260821/CHANGE_RECEIPT.json,Unsupported by current fixture evidence.
+G-009,three-owner conformance,full three-owner conformance,true,DEGRADED,docs/receipts/autonomous-loop-20260821/CHANGE_RECEIPT.json,Mnemes offline build requires uncached allocator-api2.

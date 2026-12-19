@@ -1,0 +1,12 @@
+{
+  "claim_supported": "supported",
+  "mnemes_observed": true,
+  "native_verified": true,
+  "replay_verified": true,
+  "schema": "witnessed-workbench.final-retrieval-projection/v1",
+  "scope_note": "Derived retrieval view only; it is not execution authority, a pack, or a ClaimLedger bundle.",
+  "source_projection_sha256": "2c2f43e4ed55840dd32f1d8d378d04d361ec42333a2afd86e432bef94e92749d",
+  "state": "verified",
+  "vault_available": true,
+  "verification_receipt_sha256": "98de0774629fb1d332965e82eab1a356246adc7aa4c3cf026e61222f37b7794d"
+}

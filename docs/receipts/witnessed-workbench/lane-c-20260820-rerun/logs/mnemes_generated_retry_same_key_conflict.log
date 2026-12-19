@@ -1,0 +1,11 @@
+$ cargo test --offline --test witnessed_workbench_fixture imports_real_generated_projection_when_fixture_paths_are_explicit -- --exact
+# cwd: /home/sikmindz/Coding/mnemes
+# exit: 101
+
+[stdout]
+
+[stderr]
+error: failed to download `allocator-api2 v0.2.21`
+
+Caused by:
+  attempting to make an HTTP request, but --offline was specified

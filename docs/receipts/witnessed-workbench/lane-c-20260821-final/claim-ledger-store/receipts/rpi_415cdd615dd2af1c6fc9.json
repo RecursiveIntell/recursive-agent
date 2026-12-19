@@ -1,0 +1,14 @@
+{
+  "bundle_id": "bdl_53a6dd02f185305b90a8",
+  "import_id": "rpi_415cdd615dd2af1c6fc9",
+  "ledger_append_receipt_ref": "lap_cf6a2fbea4fc5ceb71f9",
+  "output_digest": "36df8a5ca92119dc7eefcb7a51aa31442cd8cddeb4683eefd515d6f0c596d2d7",
+  "pack_content_digest": "697337d4236b2f016d53f5282986fc48b7fdb84403c72b11d8b21631069d048e",
+  "pack_manifest_digest": "e4162599990c24eee3e99569e77bcee112fa697e6d22080a201b976bea34d58a",
+  "projection_digest": "2c2f43e4ed55840dd32f1d8d378d04d361ec42333a2afd86e432bef94e92749d",
+  "projection_id": "120933762e81d31f9fa869a845c49ebb7e427776bb6f23d5b1fc223f6ddd619c",
+  "receipt_version": "RunPackImportReceiptV1",
+  "recorded_time": "2026-08-21T04:52:56.217973Z",
+  "state": "pack_verified",
+  "verification_receipt_digest": "2ffebf2945304c2cd46ebcdd093683a7b576d551b281e0da3fb05e368c671f7a"
+}
