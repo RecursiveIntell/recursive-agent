@@ -1,0 +1,10 @@
+{
+  "different_bytes_same_key_rejected": true,
+  "idempotent": true,
+  "operation_id": "adcbe4d8-158b-40a6-8af2-836bf52360be",
+  "projection_sha256": "2c2f43e4ed55840dd32f1d8d378d04d361ec42333a2afd86e432bef94e92749d",
+  "provenance_edge_count": 1,
+  "receipt_id": "op-receipt:adcbe4d8-158b-40a6-8af2-836bf52360be",
+  "recorded_at": "2026-08-21T04:53:01.128903498+00:00",
+  "schema": "witnessed-workbench.mnemes-fixture-result/v1"
+}

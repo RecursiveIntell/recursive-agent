@@ -1,0 +1,12 @@
+gate_id,claim_or_invariant,command_or_witness,required,status,evidence_ref,notes
+G-001,workspace all-target tests,cargo test --workspace --all-targets --locked --no-fail-fast=0,true,PASS,docs/receipts/recursive-agent-remediation-20260821/CHANGE_RECEIPT.json,Observed local command pass only.
+G-002,strict workspace Clippy,cargo clippy --workspace --all-targets --locked -- -D warnings,true,PASS,docs/receipts/recursive-agent-remediation-20260821/CHANGE_RECEIPT.json,Observed local command pass only.
+G-003,workspace formatting,cargo fmt --all -- --check,true,PASS,docs/receipts/recursive-agent-remediation-20260821/CHANGE_RECEIPT.json,Observed local command pass only.
+G-004,supply-chain policy,cargo deny check advisories bans licenses sources,true,BLOCKED,docs/receipts/recursive-agent-remediation-20260821/CHANGE_RECEIPT.json,Exit 4 because webpki-roots CDLA-Permissive-2.0 is rejected.
+G-005,operational fuzzing,cargo fuzz --version,true,BLOCKED,docs/receipts/recursive-agent-remediation-20260821/CHANGE_RECEIPT.json,cargo-fuzz unavailable.
+G-006,three-owner conformance,full three-owner conformance,true,DEGRADED,docs/receipts/recursive-agent-remediation-20260821/CHANGE_RECEIPT.json,Mnemes offline build requires uncached allocator-api2.
+G-007,live provider/autonomy/reliability evidence,authorized public-boundary acceptance,true,NOT_RUN,docs/receipts/recursive-agent-remediation-20260821/CHANGE_RECEIPT.json,No promotion evidence recorded.
+G-008,PackVault durable admission recovery,cargo test -p recursive-agent-ledger --test pack_vault_recovery,true,PASS,docs/receipts/recursive-agent-remediation-20260821/CHANGE_RECEIPT.json,14 focused recovery and tamper tests passed.
+G-009,MCTS action selection,cargo test -p recursive-agent-runner autonomous::tests::mcts_selection_executes_only_the_highest_scored_intent -- --exact,true,PASS,docs/receipts/recursive-agent-remediation-20260821/CHANGE_RECEIPT.json,Only the highest-scored selected intent executes.
+G-010,recursive child lineage regression,cargo test -p recursive-agent-runner autonomous::tests::recursive_child_is_lineaged_and_restart_verifiable -- --exact,true,PASS,docs/receipts/recursive-agent-remediation-20260821/CHANGE_RECEIPT.json,Existing recursive child invariant remained green.
+G-011,runner strict Clippy,cargo clippy -p recursive-agent-runner --all-targets -- -D warnings,true,PASS,docs/receipts/recursive-agent-remediation-20260821/CHANGE_RECEIPT.json,Post-change strict lint pass.

@@ -1,0 +1,96 @@
+{
+  "schema": "ChangeReceiptV1",
+  "task_id": "recursive-agent-delegation-e7fc5338-verification-closeout-20260821",
+  "evidence_cutoff": "2026-08-21T04:43:29Z",
+  "source_owner": {
+    "repository": "recursive-agent",
+    "root": "/home/sikmindz/Coding/recursive-agent",
+    "branch": "main",
+    "head": "469777c54b170b2c6f288fae1b6e43dbb2fa5b4a"
+  },
+  "intended_scope": [
+    "reconcile the three completed delegation lanes against current source",
+    "verify native daemon/CLI/Hermes IPC, evidence/workbench, and autonomous runner changes",
+    "rerun focused and full workspace validation",
+    "rerun generated three-owner conformance from a fresh disposable root"
+  ],
+  "non_goals": [
+    "commit, push, merge, publish, deploy, reset, or clean the dirty worktree",
+    "modify ~/Coding/Libraries or /home/sikmindz/Coding/mnemes",
+    "claim the Mnemes owner gate passed while its dependency is unavailable",
+    "claim production or release readiness from local evidence alone"
+  ],
+  "changed_paths": [
+    "crates/recursive-agent-cli/Cargo.toml",
+    "crates/recursive-agent-cli/src/main.rs",
+    "crates/recursive-agent-daemon/src/protocol.rs",
+    "crates/recursive-agent-daemon/src/server.rs",
+    "crates/recursive-agent-ledger/src/lib.rs",
+    "crates/recursive-agent-ledger/tests/pack_vault_recovery.rs",
+    "crates/recursive-agent-runner/src/autonomous.rs",
+    "crates/recursive-agent-runner/src/runtime.rs",
+    "integrations/hermes-native/__init__.py",
+    "integrations/hermes-native/client.py",
+    "integrations/hermes-native/tests/test_registration.py",
+    "scripts/phase5_offline_conformance.py",
+    "docs/operator-status-ladder.md",
+    "docs/receipts/witnessed-workbench/lane-c-20260821-rerun/",
+    "docs/receipts/closeout-20260821/deleg-e7fc5338-CHANGE_RECEIPT.json"
+  ],
+  "validation": {
+    "passed": [
+      "cargo fmt --all -- --check (exit 0)",
+      "cargo test -p recursive-agent-runner -p recursive-agent-mcts -p recursive-agent-memory -p recursive-agent-skills (exit 0)",
+      "cargo clippy -p recursive-agent-runner -p recursive-agent-mcts -p recursive-agent-memory -p recursive-agent-skills --all-targets -- -D warnings (exit 0)",
+      "cargo test -p recursive-agent-daemon --tests -p recursive-agent-cli --all-targets (exit 0)",
+      "PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q --rootdir=integrations/hermes-native/tests integrations/hermes-native/tests (7 passed)",
+      "cargo test --workspace --all-targets --no-fail-fast --locked (exit 0)",
+      "cargo clippy --workspace --all-targets --locked -- -D warnings (exit 0)",
+      "git diff --check (exit 0)",
+      "native_fresh_run_pack_and_vault (exit 0)",
+      "native_generated_projection (exit 0)",
+      "ClaimLedger generated projection adapter (exit 0; pack_verified; tamper rejected without durable state)",
+      "fresh generated projection differs from the frozen fixture and was used by the native/ClaimLedger lanes"
+    ],
+    "blocked": [
+      "Mnemes generated projection adapter: cargo test --offline exits 101 because anndists v0.1.5 is unavailable locally and offline mode forbids the required download"
+    ],
+    "skipped": [
+      "no provider, graph, council, or network execution",
+      "no external mutation or release operation",
+      "CLI IPC does not yet perform follow-up status/verify polling; daemon status/verify and Python adapter readback surfaces are tested"
+    ]
+  },
+  "artifacts": [
+    {
+      "path": "docs/receipts/witnessed-workbench/lane-c-20260821-rerun/phase5-conformance.json",
+      "sha256": "8954b1e489dff56c94f709b48170dbb291f0268cc55309ea872249e378d8400f"
+    },
+    {
+      "path": "docs/receipts/witnessed-workbench/lane-c-20260821-rerun/recursive-agent-projection.json",
+      "sha256": "e1010b504f8caad739ceaef616e2bb2904663ac030f65ed05da9968c042df7f5"
+    },
+    {
+      "path": "docs/receipts/witnessed-workbench/lane-c-20260821-rerun/recursive-agent-verification-receipt.json",
+      "sha256": "8ee38d95ebddd03b561caf2707b6f30b44ed452d9ebd90da688fbce3646e597e"
+    }
+  ],
+  "evidence_state": {
+    "native_kernel_ipc_and_adapter": "verified within scoped tests; CLI polling limitation documented",
+    "pack_vault_and_generated_evidence": "verified locally",
+    "recursive_autonomy": "verified by focused package tests, workspace tests, and workspace clippy",
+    "claim_ledger_generated_projection": "verified",
+    "mnemes_generated_projection": "blocked/unknown",
+    "lane_c_overall": "degraded; passed=false",
+    "full_acceptance_bundle": "blocked/unknown"
+  },
+  "unresolved_delta": [
+    "Provide authorized offline availability for Mnemes dependency anndists v0.1.5, then rerun the exact Mnemes conformance case.",
+    "Decide whether CLI IPC should add a follow-up status/verify polling sequence or remain submit-response-only by contract.",
+    "Preserve and attribute the broader pre-existing dirty worktree before any commit or release action.",
+    "Run the final clean-host/release gate only after the three-owner conformance receipt is green."
+  ],
+  "rollback": "No rollback was performed. No commit or external mutation occurred. Preserve all current dirty state. If this verification packet is quarantined, remove only the newly created delegation closeout receipt and lane-c-20260821-rerun directory under explicit path-level authorization.",
+  "next_gate": "Resolve the Mnemes offline dependency blocker, rerun the exact generated-projection test, and issue a new receipt without overwriting the degraded receipt preserved here.",
+  "complete": false
+}

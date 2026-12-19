@@ -1,0 +1,92 @@
+{
+  "schema": "ChangeReceiptV1",
+  "task_id": "recursive-agent-local-kernel-and-witnessed-workbench-final-20260821",
+  "evidence_cutoff": "2026-08-21T04:55:52Z",
+  "source_owner": {
+    "repository": "recursive-agent",
+    "root": "/home/sikmindz/Coding/recursive-agent",
+    "branch": "main",
+    "head": "469777c54b170b2c6f288fae1b6e43dbb2fa5b4a"
+  },
+  "intended_scope": [
+    "close the delegated native-kernel and autonomous-runtime implementation lanes",
+    "harden PackVault admission and recovery with fault-injection coverage",
+    "run generated three-owner Recursive Agent -> ClaimLedger -> Mnemes conformance",
+    "exercise clean-host pack restore and recorded replay",
+    "render a projection-only final retrieval status",
+    "run independent local validation and update the claim fence to current evidence"
+  ],
+  "non_goals": [
+    "commit, push, merge, publish, deploy, reset, clean, or mutate external services",
+    "modify ClaimLedger or Mnemes source",
+    "install or certify a real Hermes plugin-loader deployment",
+    "claim production readiness, general security certification, or provider-backed replay"
+  ],
+  "changed_paths": [
+    "Cargo.lock",
+    "crates/recursive-agent-cli/Cargo.toml",
+    "crates/recursive-agent-cli/src/main.rs",
+    "crates/recursive-agent-contracts/tests/hardening_v5_quarantine.rs",
+    "crates/recursive-agent-contracts/tests/phase1_effect_surface.rs",
+    "crates/recursive-agent-daemon/src/protocol.rs",
+    "crates/recursive-agent-daemon/src/server.rs",
+    "crates/recursive-agent-ledger/src/lib.rs",
+    "crates/recursive-agent-ledger/tests/pack_vault_recovery.rs",
+    "crates/recursive-agent-mcts/src/lib.rs",
+    "crates/recursive-agent-memory/src/lib.rs",
+    "crates/recursive-agent-runner/Cargo.toml",
+    "crates/recursive-agent-runner/src/autonomous.rs",
+    "crates/recursive-agent-runner/src/lib.rs",
+    "crates/recursive-agent-runner/src/runtime.rs",
+    "crates/recursive-agent-skills/src/lib.rs",
+    "docs/claims.md",
+    "docs/operator-status-ladder.md",
+    "docs/receipts/witnessed-workbench/lane-c-20260821-final/",
+    "integrations/hermes-native/__init__.py",
+    "integrations/hermes-native/client.py",
+    "integrations/hermes-native/tests/test_registration.py",
+    "scripts/phase5_offline_conformance.py"
+  ],
+  "validation": {
+    "passed": [
+      {"command": "cargo fmt --all -- --check", "exit_code": 0},
+      {"command": "cargo test --workspace --all-targets --no-fail-fast --locked", "exit_code": 0},
+      {"command": "cargo clippy --workspace --all-targets --locked -- -D warnings", "exit_code": 0},
+      {"command": "cargo deny check advisories bans licenses sources", "exit_code": 0},
+      {"command": "cargo audit", "exit_code": 0},
+      {"command": "PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q --rootdir=integrations/hermes-native/tests integrations/hermes-native/tests", "exit_code": 0, "result": "7 passed"},
+      {"command": "python3 -m py_compile scripts/phase5_offline_conformance.py", "exit_code": 0},
+      {"command": "git diff --check", "exit_code": 0},
+      {"command": "cargo test -p recursive-agent-ledger --test crash_recovery two_process_append_race_has_one_predecessor_owner -- --exact", "exit_code": 0, "repetitions": 10},
+      {"command": "cargo test --offline --test witnessed_workbench_fixture imports_real_generated_projection_when_fixture_paths_are_explicit -- --exact", "cwd": "/home/sikmindz/Coding/mnemes", "exit_code": 0},
+      {"command": "python3 scripts/phase5_offline_conformance.py --root docs/receipts/witnessed-workbench/lane-c-20260821-final", "exit_code": 0, "result": "verified / passed=true"}
+    ],
+    "blocked_or_deferred": [
+      "Real installed Hermes plugin-loader admission and isolated-host smoke remain uncertified.",
+      "CLI IPC currently returns the daemon submit response without follow-up status/verify polling; daemon and Python adapter readback are tested.",
+      "Fuzzing remains blocked pending a pinned operational fuzz toolchain and bounded clean fuzz receipt.",
+      "Production deployment, external security review, provider-backed replay, and release authority remain out of scope."
+    ]
+  },
+  "artifacts": [
+    {"path": "docs/receipts/witnessed-workbench/lane-c-20260821-final/phase5-conformance.json", "sha256": "b36deb779933948cfb39cc0c2c942b8a319ce127d571cd78ba2e1747eb0b5046"},
+    {"path": "docs/receipts/witnessed-workbench/lane-c-20260821-final/final-retrieval-projection.json", "sha256": "e1485e7da1aaa13440e581c5af071b4187f6d87d23b4fd4f5b9da3a7925fb143"},
+    {"path": "docs/receipts/witnessed-workbench/lane-c-20260821-final/recursive-agent-projection.json", "sha256": "2c2f43e4ed55840dd32f1d8d378d04d361ec42333a2afd86e432bef94e92749d"},
+    {"path": "docs/receipts/witnessed-workbench/lane-c-20260821-final/recursive-agent-verification-receipt.json", "sha256": "98de0774629fb1d332965e82eab1a356246adc7aa4c3cf026e61222f37b7794d"},
+    {"path": "docs/claims.md", "sha256": "26974629b0618f3c120119962c9adbcf11ef74ec096aa3188b87f289801ad730"}
+  ],
+  "evidence_state": {
+    "native_kernel": "verified locally",
+    "autonomous_recursive_runtime": "verified locally",
+    "packvault_and_crash_recovery": "verified locally",
+    "generated_three_owner_conformance": "verified locally",
+    "clean_host_restore_and_recorded_replay": "verified locally",
+    "final_retrieval_projection": "verified test-only projection",
+    "hermes_real_plugin_loader": "blocked/unknown",
+    "production_release": "blocked/unknown"
+  },
+  "rollback": "No rollback performed. No commit or external mutation occurred. Preserve the dirty worktree. Any quarantine must be path-scoped to newly generated receipts or caches; do not blanket-clean unrelated pre-existing artifacts.",
+  "next_gate": "If release or deployment is desired, authorize a separate clean-source release pass, operational fuzz receipt, real Hermes loader admission test, CLI IPC polling decision, and production deployment review.",
+  "complete": true,
+  "release_state": "blocked_by_explicit_non_goals_and_remaining_gates"
+}
