@@ -37,6 +37,17 @@ def test_gate_is_scheduled_not_only_pr_triggered() -> None:
     assert crons, "schedule block has no cron"
 
 
+def test_libraries_checkout_uses_read_token_without_persisting_credentials() -> None:
+    """Libraries is checked out with a read token that must not land in .git/config."""
+    text = workflow_text()
+    assert text.count("repository: RecursiveIntell/Libraries") == 1
+    libraries = text.split("repository: RecursiveIntell/Libraries", 1)[1].split(
+        "\n      - name:", 1
+    )[0]
+    assert "token: ${{ secrets.LIBRARIES_READ_TOKEN || github.token }}" in libraries
+    assert "persist-credentials: false" in libraries
+
+
 def test_gate_pins_tool_and_actions() -> None:
     text = workflow_text()
     assert "cargo-deny@0.19.8" in text, "cargo-deny version must be pinned"
