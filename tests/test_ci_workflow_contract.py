@@ -20,6 +20,12 @@ def test_workflow_uses_immutable_paired_sources_and_sibling_topology() -> None:
     assert "path: Libraries" in text
     assert 'path = "../Libraries/' in text
     assert "absolute dependency path" in text
+    assert text.count("repository: RecursiveIntell/Libraries") == 1
+    libraries = text.split("repository: RecursiveIntell/Libraries", 1)[1].split(
+        "\n      - name:", 1
+    )[0]
+    assert "token: ${{ secrets.LIBRARIES_READ_TOKEN || github.token }}" in libraries
+    assert "persist-credentials: false" in libraries
 
 
 def test_workflow_runs_canonical_locked_workspace_gates() -> None:
